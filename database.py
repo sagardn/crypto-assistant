@@ -3,6 +3,7 @@ SQLite database for storing price history, portfolio, and alerts.
 """
 
 import aiosqlite
+import sqlite3
 import json
 import time
 from config import DB_PATH
