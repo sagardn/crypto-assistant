@@ -154,6 +154,9 @@ class TelegramBot:
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_settings_toggle, pattern=r"^toggle:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_action_callback, pattern=r"^(sell|remove):"))
+        self.app.add_handler(CallbackQueryHandler(self.handle_cancel_screenshot_trade, pattern=r"^cancel_ss_trade:"))
+        # Photo handler — auto-detect trades from screenshots
+        self.app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo_message))
         # Text message handler — must be last (catches all non-command text)
         self.app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND, self.handle_text_message
@@ -1726,3 +1729,118 @@ class TelegramBot:
 
         msg += "\n💡 Use /pnl for total P&L summary"
         await update.message.reply_html(msg)
+
+    # ─── Screenshot Auto-Trade ────────────────────────────────
+
+    async def handle_photo_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Auto-detect trades from screenshots (Binance, Bybit, etc.)."""
+        if not self._auth_check(update):
+            return
+
+        if not self.ai_analyzer or not self.ai_analyzer.gemini_key:
+            await update.message.reply_html(
+                "❌ Screenshot analysis requires <b>Gemini API key</b>.\n"
+                "Set <code>GEMINI_API_KEY</code> in your .env file."
+            )
+            return
+
+        # Send processing status
+        status_msg = await update.message.reply_text("📸 Analyzing screenshot for trade info...")
+
+        try:
+            # Download the highest resolution photo
+            photo = update.message.photo[-1]  # Highest res
+            file = await self.app.bot.get_file(photo.file_id)
+            image_bytes = await file.download_as_bytearray()
+
+            # Extract trade info using Gemini Vision
+            result = await self.ai_analyzer.extract_trade_from_screenshot(bytes(image_bytes))
+
+            if not result:
+                await status_msg.edit_text(
+                    "❌ Could not detect a trade in this screenshot.\n\n"
+                    "💡 Make sure the screenshot clearly shows:\n"
+                    "• Coin pair (e.g. ETHUSDT)\n"
+                    "• Entry/fill price\n"
+                    "• Order type (spot/futures)"
+                )
+                return
+
+            # Extract fields
+            symbol = result.get("coin_symbol", "").upper().replace("USDT", "")
+            entry_price = float(result.get("entry_price", 0))
+            trade_type = result.get("trade_type", "spot").lower()
+            leverage = int(result.get("leverage", 1))
+            direction = result.get("direction", "long").lower()
+            amount_invested = float(result.get("amount_invested", 0))
+            price_range = float(result.get("price_range", 0))
+
+            if not symbol or not entry_price:
+                await status_msg.edit_text("❌ AI could not extract coin or price from this screenshot.")
+                return
+
+            # Search for the coin on CoinGecko
+            search = await self.coingecko.search_coin(symbol)
+            if not search:
+                await status_msg.edit_text(f"❌ Coin '{symbol}' not found on CoinGecko.")
+                return
+
+            coin_id = search["id"]
+            coin_name = search.get("name", symbol)
+            coin_symbol = search.get("symbol", symbol).upper()
+
+            # Auto price range if not provided
+            if not price_range or price_range <= 0:
+                price_range = entry_price * 0.005  # 0.5% default
+
+            # Open the trade
+            await self.db.open_trade(
+                coin_id, search.get("symbol", symbol),
+                entry_price, price_range,
+                trade_type, leverage=leverage, direction=direction,
+                investment_amount=amount_invested
+            )
+
+            # Build confirmation message
+            dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
+            if trade_type == "futures":
+                label = f"⚡ FUTURES ({leverage}x) {dir_label}"
+            else:
+                label = "📈 SPOT"
+
+            invest_line = ""
+            if amount_invested > 0:
+                invest_line = f"💵 Invested: <b>${amount_invested:,.2f}</b>\n"
+
+            msg = (
+                f"📸✅ <b>Trade Auto-Registered from Screenshot!</b>\n\n"
+                f"{label} — <b>{coin_name} ({coin_symbol}/USDT)</b>\n\n"
+                f"💰 Entry: <b>${entry_price:,.4f}</b>\n"
+                f"🎯 Range: <b>${price_range:,.4f}</b>\n"
+                f"{invest_line}"
+                f"\n🔔 You'll get live P&L alerts every 2 min\n"
+                f"💡 Use /sell {coin_id} when you close the trade"
+            )
+
+            cancel_btn = InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ Cancel (Wrong Detection)", callback_data=f"cancel_ss_trade:{coin_id}")]
+            ])
+
+            await status_msg.edit_text(msg, parse_mode="HTML", reply_markup=cancel_btn)
+
+        except Exception as e:
+            logger.error(f"Screenshot trade error: {e}", exc_info=True)
+            await status_msg.edit_text(f"❌ Error processing screenshot: {str(e)[:100]}")
+
+    async def handle_cancel_screenshot_trade(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Cancel a trade that was auto-registered from a screenshot."""
+        query = update.callback_query
+        await query.answer()
+
+        coin_id = query.data.split(":")[1]
+        await self.db.close_trade(coin_id)
+
+        await query.edit_message_text(
+            f"🗑️ Trade for <b>{coin_id}</b> has been cancelled.",
+            parse_mode="HTML"
+        )

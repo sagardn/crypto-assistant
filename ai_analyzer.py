@@ -572,3 +572,104 @@ Provide a 2-sentence prediction: Will it keep going UP, or reverse DOWN?
 End your response with a clear '🔮 **PREDICTION: UP**' or '🔮 **PREDICTION: DOWN**'."""
 
         return await self._query_consensus(prompt, max_tokens=150)
+
+    # ─── Screenshot Trade Extraction (Gemini Vision) ─────────
+
+    async def extract_trade_from_screenshot(self, image_bytes: bytes) -> dict | None:
+        """Use Gemini Vision API to extract trade details from a Binance screenshot."""
+        if not self.gemini_key:
+            logger.error("Gemini API key not configured — cannot analyze screenshots")
+            return None
+
+        await self._ensure_session()
+
+        import base64
+        b64_image = base64.b64encode(image_bytes).decode("utf-8")
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": self.gemini_key
+        }
+
+        prompt = (
+            "You are an expert at reading crypto exchange screenshots from Binance, Bybit, OKX, and similar platforms.\n"
+            "Analyze this screenshot and extract the trade information.\n\n"
+            "Return ONLY valid JSON with these exact fields (no markdown, no extra text):\n"
+            "{\n"
+            '  "coin_symbol": "ETH",\n'
+            '  "entry_price": 2176.50,\n'
+            '  "trade_type": "spot",\n'
+            '  "leverage": 1,\n'
+            '  "direction": "long",\n'
+            '  "amount_invested": 50.0,\n'
+            '  "price_range": 5.0\n'
+            "}\n\n"
+            "Rules:\n"
+            "- coin_symbol: The trading pair base coin (e.g. ETH from ETHUSDT). Always uppercase, without USDT suffix.\n"
+            "- entry_price: The buy/entry/average price. Use the filled price if available, otherwise the order price.\n"
+            "- trade_type: 'spot' or 'futures'\n"
+            "- leverage: Integer (1 for spot, actual leverage for futures like 10, 20, etc.)\n"
+            "- direction: 'long' for buy/spot, 'short' for sell/short futures\n"
+            "- amount_invested: Total cost/margin in USDT. If you see quantity and price, multiply them. Set 0 if unclear.\n"
+            "- price_range: Suggest a reasonable range target based on the coin's price (roughly 0.3-0.5% of entry price). This is a dollar value.\n\n"
+            "If you cannot identify a trade in the screenshot, return: {\"error\": \"No trade found in screenshot\"}"
+        )
+
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": b64_image
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+
+        for attempt in range(3):
+            try:
+                async with self.session.post(
+                    GEMINI_API_URL, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                            # Clean JSON from markdown
+                            clean = text.strip()
+                            if clean.startswith("```json"): clean = clean[7:]
+                            elif clean.startswith("```"): clean = clean[3:]
+                            if clean.endswith("```"): clean = clean[:-3]
+                            try:
+                                result = json.loads(clean.strip())
+                                if "error" in result:
+                                    logger.warning(f"Screenshot AI: {result['error']}")
+                                    return None
+                                return result
+                            except json.JSONDecodeError as e:
+                                logger.error(f"Screenshot AI returned invalid JSON: {e} | Raw: {text[:200]}")
+                                return None
+                    elif resp.status == 429:
+                        logger.warning(f"Rate limited on Gemini Vision, attempt {attempt+1}/3")
+                        if attempt < 2:
+                            await asyncio.sleep(4 * (attempt + 1))
+                            continue
+                        return None
+                    else:
+                        error = await resp.text()
+                        logger.error(f"Gemini Vision API error {resp.status}: {error[:200]}")
+                        return None
+            except Exception as e:
+                logger.error(f"Gemini Vision request failed attempt {attempt+1}: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None
