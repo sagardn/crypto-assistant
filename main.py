@@ -72,6 +72,8 @@ class CryptoMonitor:
         self.last_daily_summary = ""      # date string
         self.last_cleanup = 0             # timestamp
         self.last_fear_greed_alert = 0    # timestamp
+        self.trade_ai_cache = {}          # AI prediction memory
+        self.telegram.trade_ai_cache = self.trade_ai_cache # Shared pointer
 
     async def start(self):
         """Initialize and start all components."""
@@ -183,8 +185,8 @@ class CryptoMonitor:
                     for alert in alerts:
                         change_24h = alert.get("price_change_24h", 0)
                         
-                        # Alert if bouncing UP after a >=5% drop
-                        if alert["direction"] == "UP" and change_24h <= -5.0:
+                        # Alert if bouncing UP after a >=9% drop
+                        if alert["direction"] == "UP" and change_24h <= -9.0:
                             log(f"🔔 POTENTIAL BOUNCE: {alert['symbol']} up {alert['pct_change']}% after {change_24h:.1f}% drop")
                             
                             is_buy = False
@@ -221,11 +223,8 @@ class CryptoMonitor:
                                 if is_buy:
                                     log(f"🔔 AI APPROVED BOUNCE: {alert['symbol']}")
                                     await self.telegram.send_buy_suggestion(opp, ai_analysis)
-                        elif abs(alert["pct_change"]) >= 2.0:
-                            # Send standard price alert for massive whale pumps/dumps (>2.0% flash move)
-                            await self.telegram.send_price_alert(alert)
                         else:
-                            # Skip normal small price fluctuations to reduce noise
+                            # Skip all normal price fluctuations and whale dumps to reduce noise
                             continue
 
                 # 4. Fetch global data & check crash
@@ -554,9 +553,6 @@ class CryptoMonitor:
 
             # Fetch hourly AI prediction
             now = time.time()
-            if not hasattr(self, "trade_ai_cache"):
-                self.trade_ai_cache = {}
-            
             cache = self.trade_ai_cache.get(coin_id, {"timestamp": 0, "pred": ""})
             if now - cache["timestamp"] > 3600 and self.ai_analyzer and self.ai_analyzer.is_configured():
                 coin_data = next((c for c in market_data if c.get("id") == coin_id), None)
@@ -598,20 +594,13 @@ class CryptoMonitor:
             # Profit alert: price above entry
             elif pnl_dollars > 0:
                 if is_target_hit:
-                    # AI quick consensus
-                    ai_prediction = ""
-                    if self.ai_analyzer and self.ai_analyzer.is_configured():
-                        pred = await self.ai_analyzer.analyze_quick_direction(coin_data)
-                        if pred:
-                            ai_prediction = f"\n\n🤖 <b>AI Prediction:</b>\n{pred}"
-
                     msg = (
                         f"🟢🟢 {label} <b>{symbol}/USDT</b> — TARGET HIT 🎯\n"
                         f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
                         f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
                         f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
                         f"\n🎯 Target REACHED!\n"
-                        f"💡 Consider taking profits!{ai_prediction}\n\n"
+                        f"💡 Consider taking profits!\n\n"
                         f"Use /sell {coin_id} to close"
                     )
                 else:

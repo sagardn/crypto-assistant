@@ -899,6 +899,15 @@ class TelegramBot:
         data = await self.coingecko.get_prices([coin_id])
         current_price = data[0].get("current_price", 0) if data else 0
 
+        # Fat-Finger Safety Check (Preventing +/- 35,000% P&L maths)
+        if current_price > 0 and abs(current_price - entry_price) / current_price > 0.5:
+            await update.message.reply_html(
+                f"❌ <b>Input Error:</b> Your entry price (${entry_price}) is >50% away from the actual market price (${current_price}).\n\n"
+                f"Did you swap your <b>price</b> and <b>range</b> targets by accident?\n"
+                f"<i>Format: /buy [coin] [price] [range]</i>"
+            )
+            return
+
         # Open trade
         await self.db.open_trade(
             coin_id, search.get("symbol", coin_query), entry_price, price_range,
@@ -1056,23 +1065,30 @@ class TelegramBot:
                 if invest_amt:
                     pnl_dollars = invest_amt * (pnl_pct / 100)
                     total_pnl += pnl_dollars
-                    pnl_text = f"${pnl_dollars:+,.2f} ({pnl_pct:+.1f}%)"
+                    pnl_text = f"{pnl_pct:+.1f}% (${pnl_dollars:+,.2f})"
                 else:
                     total_pnl += 0  # Cannot reliably track total without investments
-                    pnl_text = f"{pnl_pct:+.1f}% (${pnl:+.4f}/c)"
+                    pnl_text = f"{pnl_pct:+.1f}%"
                 emoji = "🟢" if pnl >= 0 else "🔴"
             else:
                 emoji = "❓"
-                pnl_text = "(price unavailable)"
+                pnl_text = "N/A"
 
             dir_label = "S" if direction == "short" else "L"
             label = f"⚡F({leverage}x){dir_label}" if trade_type == "futures" else "📈S"
-            target_price = entry - rng if direction == "short" else entry + rng
+            
+            # Fetch AI from shared memory cache
+            ai_str = ""
+            if hasattr(self, "trade_ai_cache"):
+                cache = self.trade_ai_cache.get(coin_id)
+                if cache and cache.get("pred"):
+                    ai_str = f" | 🤖 AI: {cache['pred']}"
+
             msg += (
                 f"{emoji} {label} <b>{symbol}/USDT</b>\n"
                 f"   Entry: ${entry:,.4f} | Now: ${current:,.4f}\n"
                 f"   P&L: <b>{pnl_text}</b>\n"
-                f"   Range: ${rng:,.4f} | Target: ${target_price:,.4f}\n\n"
+                f"   Range: ${rng:,.4f}{ai_str}\n\n"
             )
 
         total_emoji = "🟢" if total_pnl >= 0 else "🔴"
