@@ -833,12 +833,13 @@ class TelegramBot:
                 "<b>Spot trade:</b>\n"
                 "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt;\n\n"
                 "<b>Futures trade:</b>\n"
-                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; f l10\n\n"
+                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; f l10 $6.28\n\n"
                 "<b>Examples:</b>\n"
                 "/buy eth 2142 6 — Spot ETH\n"
-                "/buy btc 67000 500 f l20 — 20x Long BTC\n"
-                "/short sol 150 5 l10 — 10x Short SOL\n\n"
-                "💡 Range = profit/loss target in $"
+                "/buy btc 67000 500 f l20 $50 — 20x Long, $50 margin\n"
+                "/short sol 150 5 l10 $10 — 10x Short, $10 margin\n\n"
+                "💡 Range = profit/loss target in $\n"
+                "💡 $amount = your margin to track dollar P&L"
             )
             return
 
@@ -879,6 +880,15 @@ class TelegramBot:
                 leverage = int(extra_args[i+1])
                 trade_type = "futures"
 
+        # Parse optional investment/margin amount ($X or just a number after flags)
+        investment_amount = 0
+        for arg in extra_args:
+            if arg.startswith("$"):
+                try:
+                    investment_amount = float(arg[1:])
+                except ValueError:
+                    pass
+
         if trade_type == "futures" and leverage is None:
             from config import FUTURES_LEVERAGE
             leverage = FUTURES_LEVERAGE
@@ -911,7 +921,8 @@ class TelegramBot:
         # Open trade
         await self.db.open_trade(
             coin_id, search.get("symbol", coin_query), entry_price, price_range,
-            trade_type, leverage=leverage, direction=direction
+            trade_type, leverage=leverage, direction=direction,
+            investment_amount=investment_amount
         )
 
         dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
