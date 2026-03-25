@@ -224,6 +224,39 @@ class CryptoMonitor:
                     momentum = self.analyzer.detect_momentum(market_data)
                     for m in momentum:
                         logger.info(f"🔥 Momentum: {m['symbol']} {m['direction']}")
+                        
+                        if self.ai_analyzer.is_configured():
+                            opp = {
+                                "coin_id": m["coin_id"],
+                                "name": m["name"],
+                                "symbol": m["symbol"],
+                                "price": m["price"],
+                                "change_24h": m["change_24h"],
+                                "rsi": "N/A",
+                                "score": 0,
+                                "reasons": [f"Momentum: {m['direction']} (Streak: {m['streak']})"],
+                                "volume": m["volume"],
+                                "market_cap": m.get("market_cap", 0)
+                            }
+                            import asyncio
+                            await asyncio.sleep(1)
+                            ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
+                            if ai_analysis:
+                                try:
+                                    import json
+                                    clean = ai_analysis.strip()
+                                    if clean.startswith("```json"): clean = clean[7:]
+                                    elif clean.startswith("```"): clean = clean[3:]
+                                    if clean.endswith("```"): clean = clean[:-3]
+                                    ai_data = json.loads(clean.strip())
+                                    if ai_data.get("trade", "").upper() != "YES":
+                                        logger.info(f"🤖 AI REJECTED momentum alert for {m['symbol']}")
+                                        continue
+                                        
+                                    m['direction'] = f"{m['direction']} ✨ AI Verified"
+                                except Exception as e:
+                                    logger.error(f"Momentum AI parse error: {e}")
+                                    
                         await self.telegram.send_momentum_alert(m)
 
                 # 7. Check custom price alerts

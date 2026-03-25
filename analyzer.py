@@ -467,6 +467,38 @@ class Analyzer:
         opportunities.sort(key=lambda x: x["score"], reverse=True)
         return opportunities[:10]  # Top 10 opportunities
 
+    def get_fallback_opportunities(self, market_data):
+        """Get top coins with momentum to force AI analysis on."""
+        fallback = []
+        for coin in market_data:
+            volume = coin.get("total_volume", 0)
+            market_cap = coin.get("market_cap", 0)
+            if not volume or not market_cap or market_cap < 50_000_000:
+                continue
+                
+            vol_ratio = volume / market_cap
+            change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
+            
+            # Look for high volume coins that are moving
+            if vol_ratio > 0.05 and change_24h != 0:
+                symbol = coin.get("symbol", "???").upper()
+                fallback.append({
+                    "coin_id": coin.get("id", ""),
+                    "name": coin.get("name", coin.get("symbol_display", symbol)),
+                    "symbol": symbol,
+                    "price": coin.get("current_price", 0),
+                    "change_24h": change_24h,
+                    "rsi": "N/A",
+                    "score": 0,
+                    "reasons": [f"Fallback: High Volume ({vol_ratio/0.05:.1f}x avg)", f"24h change: {change_24h:.1f}%"],
+                    "volume": volume,
+                    "market_cap": market_cap,
+                })
+        
+        # Sort by absolute price change to get most volatile, high volume coins
+        fallback.sort(key=lambda x: abs(x["change_24h"]), reverse=True)
+        return fallback[:3]
+
     # ─── Check Custom Price Alerts ───────────────────────────
 
     async def check_price_alerts(self, market_data):

@@ -1185,22 +1185,50 @@ class TelegramBot:
             market_data, self.coingecko, force_scan=True
         )
         
+        is_fallback = False
+        if not opps:
+            # Fallback to high volume movers to force AI analysis
+            opps = analyzer.get_fallback_opportunities(market_data)
+            is_fallback = True
+            
         if not opps:
             await update.message.reply_text("❌ No actionable buy opportunities found right now.")
             return
             
-        await update.message.reply_text(f"✅ Found {min(len(opps), 3)} potential setups:")
+        await update.message.reply_text("🔎 Analyzing top potential setups with AI...")
         
+        valid_opps = 0
         for opp in opps[:3]:
             ai_analysis = None
             if self.ai_analyzer and self.ai_analyzer.is_configured():
-                # Prevent telegram spam by adding slight delay
                 import asyncio
                 await asyncio.sleep(1)
                 ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
+                
+                # Check for strict AI filter if fallback
+                if ai_analysis and is_fallback:
+                    try:
+                        import json
+                        clean = ai_analysis.strip()
+                        if clean.startswith("```json"): clean = clean[7:]
+                        elif clean.startswith("```"): clean = clean[3:]
+                        if clean.endswith("```"): clean = clean[:-3]
+                        ai_data = json.loads(clean.strip())
+                        if ai_data.get("trade", "").upper() != "YES":
+                            continue # Skip bad setups to prevent spam
+                        opp["ai_data"] = ai_data
+                    except Exception as e:
+                        logger.error(f"Scan fallback AI parse error: {e}")
+                        continue
+                        
+            valid_opps += 1
+            if is_fallback:
+                opp["reasons"].insert(0, "✨ AI-Filtered Setup")
             await self.send_buy_suggestion(opp, ai_analysis)
 
-    async def cmd_analyze_coin(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if valid_opps == 0:
+            await update.message.reply_text("❌ No actionable buy opportunities found right now after AI filtering.")
+
         """Handle /analyze <coin> command."""
         if not context.args:
             await update.message.reply_html(
