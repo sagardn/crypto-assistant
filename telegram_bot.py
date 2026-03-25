@@ -153,6 +153,7 @@ class TelegramBot:
         # Inline button callbacks
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_settings_toggle, pattern=r"^toggle:"))
+        self.app.add_handler(CallbackQueryHandler(self.handle_action_callback, pattern=r"^(sell|remove):"))
         # Text message handler — must be last (catches all non-command text)
         self.app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND, self.handle_text_message
@@ -213,7 +214,7 @@ class TelegramBot:
 
         # Always show MCap
         mcap_fmt = format_number(mcap) if mcap > 0 else "N/A"
-        msg = f"{emoji} <b>{sym}/USDT</b> {change_pct_str} | {current_fmt} → {old_fmt} | 📈 24h: {chg_24h} | Vol: {vol_fmt} | MCap: {mcap_fmt}"
+        msg = f"{emoji} <b>{sym}/USDT</b> {change_pct_str} | {old_fmt} → {current_fmt} | 📈 24h: {chg_24h} | Vol: {vol_fmt} | MCap: {mcap_fmt}"
         await self.send_message(msg)
 
     async def send_momentum_alert(self, m):
@@ -688,12 +689,17 @@ class TelegramBot:
 
     async def cmd_remove(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not context.args:
-            await update.message.reply_html("Usage: /remove &lt;coin_id&gt;")
+            portfolio = await self.db.get_portfolio()
+            if not portfolio:
+                await update.effective_message.reply_html("📭 Portfolio is empty.")
+                return
+            buttons = [[InlineKeyboardButton(f"🗑️ Remove {p['symbol'].upper()}", callback_data=f"remove:{p['coin_id']}")] for p in portfolio]
+            await update.effective_message.reply_html("Select a coin to remove:", reply_markup=InlineKeyboardMarkup(buttons))
             return
 
         coin_id = context.args[0].lower()
         await self.db.remove_from_portfolio(coin_id)
-        await update.message.reply_text(f"✅ Removed {coin_id} from portfolio")
+        await update.effective_message.reply_text(f"✅ Removed {coin_id} from portfolio")
 
     async def cmd_alert(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
@@ -802,6 +808,20 @@ class TelegramBot:
         )
         await query.edit_message_text(msg, parse_mode="HTML")
 
+    async def handle_action_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle inline button press for sell / remove."""
+        query = update.callback_query
+        await query.answer()
+        action, coin_id = query.data.split(":")
+        
+        context.args = [coin_id]
+        await query.edit_message_reply_markup(reply_markup=None)
+        
+        if action == "sell":
+            await self.cmd_sell(update, context)
+        elif action == "remove":
+            await self.cmd_remove(update, context)
+
     # ─── Trade Commands ──────────────────────────────────────
 
     async def cmd_buy(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -811,12 +831,13 @@ class TelegramBot:
             await update.message.reply_html(
                 "📈 <b>Open a Trade:</b>\n\n"
                 "<b>Spot trade:</b>\n"
-                "/buy &lt;coin&gt; &lt;entry_price&gt; &lt;range&gt;\n\n"
+                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt;\n\n"
                 "<b>Futures trade:</b>\n"
-                "/buy &lt;coin&gt; &lt;entry_price&gt; &lt;range&gt; futures\n\n"
+                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; f l10\n\n"
                 "<b>Examples:</b>\n"
-                "/buy ethereum 2142 6 — Spot ETH at $2142, $6 range\n"
-                "/buy bitcoin 67000 500 futures — Futures BTC\n\n"
+                "/buy eth 2142 6 — Spot ETH\n"
+                "/buy btc 67000 500 f l20 — 20x Long BTC\n"
+                "/short sol 150 5 l10 — 10x Short SOL\n\n"
                 "💡 Range = profit/loss target in $"
             )
             return
@@ -838,16 +859,25 @@ class TelegramBot:
             direction = "short"
             trade_type = "futures"  # shorts are usually futures
             
-        for arg in args[3:]:
+        extra_args = args[3:]
+        for i, arg in enumerate(extra_args):
             arg_lower = arg.lower()
             if arg_lower in ("futures", "future", "f"):
                 trade_type = "futures"
+                # Support "f 10" or "f l10" implicitly
+                if i + 1 < len(extra_args) and extra_args[i+1].isdigit():
+                    leverage = int(extra_args[i+1])
             elif arg_lower in ("short", "down"):
                 direction = "short"
                 trade_type = "futures"
-            elif arg_lower.startswith("l") and arg_lower[1:].isdigit():
+                if i + 1 < len(extra_args) and extra_args[i+1].isdigit():
+                    leverage = int(extra_args[i+1])
+            elif arg_lower.startswith("l") and len(arg_lower) > 1 and arg_lower[1:].isdigit():
                 leverage = int(arg_lower[1:])
-                trade_type = "futures"  # Leverage implies futures
+                trade_type = "futures"
+            elif arg_lower == "l" and i + 1 < len(extra_args) and extra_args[i+1].isdigit():
+                leverage = int(extra_args[i+1])
+                trade_type = "futures"
 
         if trade_type == "futures" and leverage is None:
             from config import FUTURES_LEVERAGE
@@ -917,10 +947,12 @@ class TelegramBot:
     async def cmd_sell(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Close a trade: /sell <coin>"""
         if not context.args:
-            await update.message.reply_html(
-                "Usage: /sell &lt;coin&gt;\n"
-                "Example: /sell ethereum"
-            )
+            trades = await self.db.get_active_trades()
+            if not trades:
+                await update.effective_message.reply_html("📭 No active trades to sell.")
+                return
+            buttons = [[InlineKeyboardButton(f"🛑 Close {t['symbol'].upper()}", callback_data=f"sell:{t['coin_id']}")] for t in trades]
+            await update.effective_message.reply_html("Select a trade to close:", reply_markup=InlineKeyboardMarkup(buttons))
             return
 
         coin_query = context.args[0].lower()
@@ -935,7 +967,7 @@ class TelegramBot:
         trade = next((t for t in trades if t["coin_id"] == coin_id), None)
 
         if not trade:
-            await update.message.reply_text(f"❌ No active trade found for {symbol}")
+            await update.effective_message.reply_text(f"❌ No active trade found for {symbol}")
             return
 
         # Get final price
@@ -980,7 +1012,7 @@ class TelegramBot:
             f"{emoji} <b>Result: {result} {pnl_str} ({pnl_pct:+.1f}%)</b>\n\n"
             f"🔕 Alerts stopped for this trade."
         )
-        await update.message.reply_html(msg)
+        await update.effective_message.reply_html(msg)
 
     async def cmd_trades(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show all open trades with current P&L."""
