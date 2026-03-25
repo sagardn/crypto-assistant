@@ -27,22 +27,32 @@ class CoinGeckoClient:
         if self.session and not self.session.closed:
             await self.session.close()
 
-    async def _get(self, endpoint, params=None):
+    async def _get(self, endpoint, params=None, retries=5):
         await self._ensure_session()
         url = f"{self.base_url}{endpoint}"
-        try:
-            async with self.session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if resp.status == 429:
-                    logger.warning("Rate limited by CoinGecko, waiting 60s...")
-                    await asyncio.sleep(60)
-                    return await self._get(endpoint, params)
-                if resp.status != 200:
-                    logger.error(f"CoinGecko API error {resp.status}: {await resp.text()}")
-                    return None
-                return await resp.json()
-        except Exception as e:
-            logger.error(f"CoinGecko request failed: {e}")
-            return None
+        
+        for attempt in range(retries):
+            try:
+                async with self.session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+                    if resp.status == 429:
+                        wait_sec = 10 * (attempt + 1)
+                        logger.warning(f"Rate limited by CoinGecko, waiting {wait_sec}s...")
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    if resp.status != 200:
+                        logger.error(f"CoinGecko API error {resp.status}: {await resp.text()[:200]}")
+                        if attempt < retries - 1:
+                            await asyncio.sleep(2)
+                            continue
+                        return None
+                    return await resp.json()
+            except Exception as e:
+                logger.error(f"CoinGecko request failed (attempt {attempt+1}): {e}")
+                if attempt < retries - 1:
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None
 
     async def get_prices(self, coin_ids=None):
         """Fetch current prices for all tracked coins."""
@@ -123,6 +133,16 @@ class CoinGeckoClient:
         })
         if data and "prices" in data:
             return [p[1] for p in data["prices"]]
+        return None
+
+    async def get_coin_ohlc(self, coin_id, days=7):
+        """Fetch OHLC candlestick data. Returns list of [ts, open, high, low, close]."""
+        data = await self._get(f"/coins/{coin_id}/ohlc", params={
+            "vs_currency": "usd",
+            "days": days
+        })
+        if data and isinstance(data, list) and len(data) > 0:
+            return data  # Each item: [timestamp_ms, open, high, low, close]
         return None
 
     async def search_coin(self, query):

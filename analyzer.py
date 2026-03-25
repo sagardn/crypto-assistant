@@ -105,6 +105,128 @@ class Analyzer:
         rsi = 100.0 - (100.0 / (1.0 + rs))
         return round(rsi, 1)
 
+    # ─── Profit Label Scoring ────────────────────────────────
+
+    @staticmethod
+    def calculate_profit_label(coin_data, rsi=None, ma_20=None, ma_50=None, chart_prices=None):
+        """
+        Calculate profit opportunity label using multi-signal scoring.
+
+        Scoring (0-10):
+          +3  RSI < 30 (oversold bounce)
+          +2  Price > 20MA AND 20MA > 50MA (confirmed uptrend)
+          +2  Volume > 2x average (momentum confirmation)
+          +1  7d trend positive
+          +1  24h dip > 3% in uptrend (buy-the-dip)
+          -2  RSI > 75 (overbought, risky entry)
+          -1  Volume declining (weak momentum)
+          -2  Price below 50MA (downtrend)
+
+        Labels:
+          8-10 → 🟢 HIGH PROFIT
+          5-7  → 🟡 MODERATE
+          3-4  → 🟠 LOW
+          0-2  → 🔴 AVOID
+
+        Args:
+            coin_data: dict with price_change_percentage_24h_in_currency, etc.
+            rsi: RSI(14) value or None
+            ma_20: 20-period MA relative to price (ma/price ratio) or None
+            ma_50: 50-period MA relative to price (ma/price ratio) or None
+            chart_prices: list of prices for MA calculation
+
+        Returns:
+            (label_text, score, reasons_list)
+        """
+        score = 5  # Start neutral
+        reasons = []
+
+        change_24h = coin_data.get("price_change_percentage_24h_in_currency", 0) or 0
+        change_7d = coin_data.get("price_change_percentage_7d_in_currency", 0) or 0
+        volume = coin_data.get("total_volume", 0)
+        mcap = coin_data.get("market_cap", 0)
+
+        # Calculate MAs from chart data if not provided
+        if chart_prices and len(chart_prices) >= 50:
+            ma_20_val = sum(chart_prices[-20:]) / 20
+            ma_50_val = sum(chart_prices[-50:]) / 50
+            current = chart_prices[-1]
+            if current > 0:
+                ma_20 = ma_20_val / current
+                ma_50 = ma_50_val / current
+
+        # ── RSI signals ──
+        if rsi is not None:
+            if rsi < 30:
+                score += 3
+                reasons.append(f"⚡ RSI {rsi:.0f} — OVERSOLD (bounce likely)")
+            elif rsi < 40:
+                score += 1
+                reasons.append(f"📊 RSI {rsi:.0f} — approaching oversold")
+            elif rsi > 75:
+                score -= 2
+                reasons.append(f"🔥 RSI {rsi:.0f} — OVERBOUGHT (risky entry)")
+            elif rsi > 65:
+                score -= 1
+                reasons.append(f"📊 RSI {rsi:.0f} — elevated")
+
+        # ── MA trend signals ──
+        if ma_20 is not None and ma_50 is not None:
+            if ma_20 < 1.0 and ma_50 < 1.0:
+                # Price above both MAs AND 20MA > 50MA = confirmed uptrend
+                if ma_20 > ma_50:
+                    score -= 2  # Price below trend
+                    reasons.append("📉 Below both MAs — downtrend")
+                else:
+                    score += 1
+            elif ma_20 >= 1.0 and ma_50 >= 1.0:
+                score += 2
+                reasons.append("📈 Above 20MA & 50MA — confirmed uptrend")
+            if ma_50 is not None and ma_50 < 0.95:
+                score -= 2
+                reasons.append("📉 Well below 50MA — strong downtrend")
+
+        # ── Volume momentum ──
+        if mcap and volume:
+            vol_ratio = volume / mcap
+            if vol_ratio > 0.10:  # > 2x typical
+                score += 2
+                reasons.append(f"🐋 Volume {vol_ratio/0.05:.1f}x average — strong momentum")
+            elif vol_ratio > 0.06:
+                score += 1
+                reasons.append(f"📦 Above-average volume ({vol_ratio/0.05:.1f}x)")
+            elif vol_ratio < 0.02:
+                score -= 1
+                reasons.append("📦 Low volume — weak momentum")
+
+        # ── Trend signals ──
+        if change_7d > 5:
+            score += 1
+            reasons.append(f"📈 7d trend: +{change_7d:.1f}% (positive)")
+        elif change_7d < -10:
+            score -= 1
+            reasons.append(f"📉 7d trend: {change_7d:.1f}% (bleeding)")
+
+        # ── Buy-the-dip in uptrend ──
+        if change_24h < -3 and change_7d > 0:
+            score += 1
+            reasons.append(f"🔄 24h dip ({change_24h:.1f}%) in positive 7d trend — dip buy signal")
+
+        # Clamp score
+        score = max(0, min(10, score))
+
+        # Label
+        if score >= 8:
+            label = "🟢 HIGH PROFIT"
+        elif score >= 5:
+            label = "🟡 MODERATE"
+        elif score >= 3:
+            label = "🟠 LOW"
+        else:
+            label = "🔴 AVOID"
+
+        return label, score, reasons
+
     # ─── Volume Spike Detection ──────────────────────────────
 
     @staticmethod
@@ -225,22 +347,29 @@ class Analyzer:
 
     # ─── Analyze Dropped Coins ───────────────────────────────
 
-    async def find_buy_opportunities(self, market_data, coingecko_client):
+    async def find_buy_opportunities(self, market_data, coingecko_client, force_scan=False):
         """Find coins that dropped significantly and might be good buys."""
         opportunities = []
 
         for coin in market_data:
             change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
-            if change_24h > -3:  # Only look at drops > 3%
+            if not force_scan and change_24h > -3:  # Only look at drops > 3% unless forced
                 continue
 
+            # Pace out requests to avoid CoinGecko 429
+            import asyncio
+            await asyncio.sleep(1.5)
+            
             # Get RSI
             chart_data = await coingecko_client.get_coin_chart(coin["id"], days=14)
             rsi = self.calculate_rsi(chart_data) if chart_data else None
 
             score, reasons = self.score_buy_opportunity(coin, rsi)
 
-            if score >= 5:  # Only suggest if score is decent
+            # If forced scan, accept score >= 3. Otherwise strictly 5+
+            min_score = 3 if force_scan else 5
+            
+            if score >= min_score:
                 opportunities.append({
                     "coin_id": coin["id"],
                     "name": coin.get("name", ""),

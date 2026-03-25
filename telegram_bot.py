@@ -3,12 +3,18 @@ Telegram bot — sends alerts, handles commands, interactive menu.
 """
 
 import logging
+import json
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes
 )
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from config import (
+    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+    DEFAULT_STOP_LOSS_PCT, DEFAULT_TAKE_PROFIT_PCT,
+    BACKTEST_DEFAULT_DAYS, BACKTEST_MAX_DAYS,
+    MAX_CONCURRENT_TRADES,
+)
 
 logger = logging.getLogger("crypto.telegram")
 
@@ -28,6 +34,40 @@ def format_number(n):
     return f"${n:.6f}"
 
 
+# ─── Coin Icons ──────────────────────────────────────────────
+COIN_ICONS = {
+    "bitcoin": "₿", "ethereum": "Ξ", "binancecoin": "🔶",
+    "solana": "◎", "ripple": "✕", "cardano": "🔵",
+    "dogecoin": "🐕", "polkadot": "⬡", "avalanche-2": "🔺",
+    "chainlink": "⬡", "polygon-pos": "🟣", "tron": "🔴",
+    "litecoin": "Ł", "uniswap": "🦄", "stellar": "✦",
+    "near": "Ⓝ", "aptos": "🅰️", "sui": "💧",
+    "arbitrum": "🔵", "optimism": "🔴", "injective-protocol": "💉",
+    "render-token": "🎨", "fetch-ai": "🤖", "pepe": "🐸",
+    "shiba-inu": "🐕‍🦺", "bonk1": "🐶", "floki": "⚡",
+    "worldcoin-wld": "🌐", "sei-network": "🌊", "celestia": "🟣",
+    "jupiter-exchange-solana": "🪐", "jito-governance-token": "⚡",
+    "ondo-finance": "🏦", "ethena": "💎", "mantra-dao": "🕉️",
+    "kaspa": "💠", "hedera-hashgraph": "ℏ", "internet-computer": "∞",
+    "vechain": "♦️", "filecoin": "📁", "aave": "👻",
+    "maker": "Ⓜ️", "thorchain": "⚡", "the-graph": "📊",
+    "lido-dao": "🏔️", "rocket-pool": "🚀", "pendle": "📈",
+    "matic-network": "🟣", "immutable-x": "🎮", "gala": "🎮",
+}
+
+
+def get_coin_icon(coin_id, symbol=""):
+    """Get icon for a coin by ID or symbol."""
+    if coin_id in COIN_ICONS:
+        return COIN_ICONS[coin_id]
+    # Fallback: try matching by common symbol
+    sym_map = {"btc": "₿", "eth": "Ξ", "sol": "◎", "xrp": "✕",
+               "doge": "🐕", "ada": "🔵", "dot": "⬡", "ltc": "Ł",
+               "bnb": "🔶", "link": "⬡", "uni": "🦄", "pepe": "🐸",
+               "shib": "🐕‍🦺", "avax": "🔺", "matic": "🟣"}
+    return sym_map.get(symbol.lower(), "🪙")
+
+
 class TelegramBot:
 
     def __init__(self, analyzer=None, db=None, coingecko=None, ai_analyzer=None):
@@ -37,7 +77,29 @@ class TelegramBot:
         self.db = db
         self.coingecko = coingecko
         self.ai_analyzer = ai_analyzer
+        self.chart_generator = None
+        self.backtester = None
+        self.risk_manager = None
+        self.smart_alerts_engine = None
+        self._init_new_modules()
         self._setup_handlers()
+
+    def _init_new_modules(self):
+        try:
+            from chart_generator import ChartGenerator
+            self.chart_generator = ChartGenerator()
+        except ImportError:
+            logger.warning("chart_generator not available")
+        try:
+            from backtester import Backtester
+            self.backtester = Backtester()
+        except ImportError:
+            logger.warning("backtester not available")
+        try:
+            from risk_manager import RiskManager
+            self.risk_manager = RiskManager(self.db) if self.db else None
+        except ImportError:
+            logger.warning("risk_manager not available")
 
     def _setup_handlers(self):
         self.app.add_handler(CommandHandler("start", self.cmd_start))
@@ -53,9 +115,16 @@ class TelegramBot:
         self.app.add_handler(CommandHandler("help", self.cmd_help))
         self.app.add_handler(CommandHandler("ai", self.cmd_ai_analysis))
         self.app.add_handler(CommandHandler("analyze", self.cmd_analyze_coin))
+        self.app.add_handler(CommandHandler("scan", self.cmd_scan))
         self.app.add_handler(CommandHandler("buy", self.cmd_buy))
         self.app.add_handler(CommandHandler("sell", self.cmd_sell))
         self.app.add_handler(CommandHandler("trades", self.cmd_trades))
+        self.app.add_handler(CommandHandler("chart", self.cmd_chart))
+        self.app.add_handler(CommandHandler("backtest", self.cmd_backtest))
+        self.app.add_handler(CommandHandler("setalert", self.cmd_setalert))
+        self.app.add_handler(CommandHandler("myalerts", self.cmd_myalerts))
+        self.app.add_handler(CommandHandler("delalert", self.cmd_delalert))
+        self.app.add_handler(CommandHandler("risk", self.cmd_risk))
         # Inline button callback (for quick buy from opportunities)
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
         # Text message handler — must be last (catches all non-command text)
@@ -125,8 +194,9 @@ class TelegramBot:
         await self.send_message(msg)
 
     async def send_buy_suggestion(self, opp, ai_analysis=None):
+        icon = get_coin_icon(opp.get('coin_id', ''), opp['symbol'])
         msg = (
-            f"💡 <b>BUY OPPORTUNITY: {opp['name']} ({opp['symbol']})</b>\n\n"
+            f"{icon} 💡 <b>BUY OPPORTUNITY: {opp['name']} ({opp['symbol']})</b>\n\n"
             f"💰 Price: {format_number(opp['price'])}\n"
             f"📉 24h Drop: {opp['change_24h']:.1f}%\n"
             f"📊 RSI: {opp.get('rsi', 'N/A')}\n"
@@ -169,8 +239,9 @@ class TelegramBot:
             await self.send_message(msg)
 
     async def send_volume_spike_alert(self, spike):
+        icon = get_coin_icon(spike.get('id', ''), spike['symbol'])
         msg = (
-            f"🐋 <b>VOLUME SPIKE: {spike['name']} ({spike['symbol']})</b>\n\n"
+            f"{icon} <b>VOLUME SPIKE: {spike['name']} ({spike['symbol']})</b>\n\n"
             f"💰 Price: {format_number(spike['price'])}\n"
             f"📦 Volume: {format_number(spike['volume'])}\n"
             f"📊 Vol/MCap Ratio: {spike['vol_ratio']:.2%}\n"
@@ -219,25 +290,22 @@ class TelegramBot:
         msg = (
             "📝 <b>Available Commands:</b>\n\n"
             "🔍 <b>Analysis:</b>\n"
-            "/analyze &lt;coin&gt; — Deep analysis of any coin\n"
-            "💬 Or just <b>type any coin name</b> (e.g. SOL, bitcoin, PEPE)\n\n"
+            "/analyze &lt;coin&gt; — Deep analysis + profit label + chart\n"
+            "/scan — Force market scan for buy opportunities\n"
+            "/chart &lt;coin&gt; [days] — Candlestick chart w/ indicators\n"
+            "/risk &lt;coin&gt; — Risk score + position sizing\n"
+            "💬 Or just <b>type any coin name</b>\n\n"
             "📊 <b>Market:</b>\n"
-            "/status — Current top coin prices\n"
-            "/summary — Market overview + AI analysis\n"
-            "/top — Top gainers & losers (24h)\n"
-            "/trending — Trending coins\n"
-            "/fear — Fear & Greed Index\n"
-            "/ai — Force AI market analysis\n\n"
+            "/status /summary /top /trending /fear /ai\n\n"
             "📈 <b>Trades:</b>\n"
-            "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; — Open spot trade\n"
-            "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; futures — Open futures\n"
-            "/sell &lt;coin&gt; — Close trade (mark sold)\n"
-            "/trades — View all open trades\n\n"
-            "📂 <b>Portfolio:</b>\n"
-            "/portfolio — View your portfolio\n"
-            "/add &lt;coin&gt; &lt;amount&gt; &lt;buy_price&gt; — Add to portfolio\n"
-            "/remove &lt;coin&gt; — Remove from portfolio\n"
-            "/alert &lt;coin&gt; &lt;above/below&gt; &lt;price&gt; — Set price alert\n\n"
+            "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; [sl=X] [tp=X]\n"
+            "/sell &lt;coin&gt; — Close trade\n"
+            "/trades — View open trades\n\n"
+            "🔔 <b>Smart Alerts:</b>\n"
+            "/setalert &lt;coin&gt; &lt;type&gt; &lt;value&gt;\n"
+            "/myalerts — View alerts | /delalert &lt;id&gt;\n\n"
+            "📊 /backtest &lt;coin&gt; &lt;strategy&gt; [days]\n"
+            "📂 /portfolio /add /remove /alert\n\n"
             "/help — This message"
         )
         await update.message.reply_html(msg)
@@ -257,10 +325,12 @@ class TelegramBot:
         msg = "📊 <b>Market Status</b>\n\n"
         for coin in data:
             symbol = coin.get("symbol", "???").upper()
+            coin_id = coin.get("id", "")
             price = coin.get("current_price", 0)
             change = coin.get("price_change_percentage_24h_in_currency", 0) or 0
+            icon = get_coin_icon(coin_id, symbol)
             emoji = "🟢" if change >= 0 else "🔴"
-            msg += f"{emoji} <b>{symbol}</b>: {format_number(price)} ({change:+.1f}%)\n"
+            msg += f"{icon} {emoji} <b>{symbol}</b>: {format_number(price)} ({change:+.1f}%)\n"
 
         await update.message.reply_html(msg)
 
@@ -281,9 +351,11 @@ class TelegramBot:
 
         msg = "📊 <b>Market Summary</b>\n\n"
         if btc:
-            msg += f"₿ BTC: {format_number(btc['current_price'])} ({btc.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%)\n"
+            icon_btc = get_coin_icon(btc.get("id", ""), btc.get("symbol", ""))
+            msg += f"{icon_btc} BTC: {format_number(btc['current_price'])} ({btc.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%)\n"
         if eth:
-            msg += f"Ξ ETH: {format_number(eth['current_price'])} ({eth.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%)\n"
+            icon_eth = get_coin_icon(eth.get("id", ""), eth.get("symbol", ""))
+            msg += f"{icon_eth} ETH: {format_number(eth['current_price'])} ({eth.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%)\n"
 
         if global_data:
             mcap = global_data.get("total_market_cap", {}).get("usd", 0)
@@ -299,11 +371,13 @@ class TelegramBot:
         sorted_data = sorted(data, key=lambda x: x.get("price_change_percentage_24h_in_currency", 0) or 0, reverse=True)
         msg += "\n🏆 <b>Top Gainers (24h):</b>\n"
         for c in sorted_data[:3]:
-            msg += f"  🟢 {c.get('symbol','').upper()}: {c.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%\n"
+            icon = get_coin_icon(c.get("id", ""), c.get("symbol", ""))
+            msg += f"  {icon} 🟢 {c.get('symbol','').upper()}: {c.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%\n"
 
         msg += "\n💀 <b>Top Losers (24h):</b>\n"
         for c in sorted_data[-3:]:
-            msg += f"  🔴 {c.get('symbol','').upper()}: {c.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%\n"
+            icon = get_coin_icon(c.get("id", ""), c.get("symbol", ""))
+            msg += f"  {icon} 🔴 {c.get('symbol','').upper()}: {c.get('price_change_percentage_24h_in_currency', 0) or 0:+.1f}%\n"
 
         await update.message.reply_html(msg)
 
@@ -324,12 +398,14 @@ class TelegramBot:
         msg = "🏆 <b>Top 10 Gainers (24h):</b>\n\n"
         for c in sorted_data[:10]:
             change = c.get("price_change_percentage_24h_in_currency", 0) or 0
-            msg += f"🟢 <b>{c.get('symbol','').upper()}</b>: {format_number(c['current_price'])} ({change:+.1f}%)\n"
+            icon = get_coin_icon(c.get("id", ""), c.get("symbol", ""))
+            msg += f"{icon} 🟢 <b>{c.get('symbol','').upper()}</b>: {format_number(c['current_price'])} ({change:+.1f}%)\n"
 
         msg += "\n💀 <b>Top 10 Losers (24h):</b>\n\n"
         for c in sorted_data[-10:]:
             change = c.get("price_change_percentage_24h_in_currency", 0) or 0
-            msg += f"🔴 <b>{c.get('symbol','').upper()}</b>: {format_number(c['current_price'])} ({change:+.1f}%)\n"
+            icon = get_coin_icon(c.get("id", ""), c.get("symbol", ""))
+            msg += f"{icon} 🔴 <b>{c.get('symbol','').upper()}</b>: {format_number(c['current_price'])} ({change:+.1f}%)\n"
 
         await update.message.reply_html(msg)
 
@@ -339,13 +415,14 @@ class TelegramBot:
             await update.message.reply_text("❌ Failed to fetch trending")
             return
 
-        msg = "🔥 <b>Trending Coins:</b>\n\n"
-        for i, coin in enumerate(trending[:10], 1):
-            item = coin.get("item", {})
-            name = item.get("name", "Unknown")
-            symbol = item.get("symbol", "???")
-            rank = item.get("market_cap_rank", "N/A")
-            msg += f"{i}. <b>{name}</b> ({symbol}) — Rank #{rank}\n"
+        msg = "📈 <b>Market Trending</b>\n\n"
+        for idx, item in enumerate(trending.get("coins", [])[:10]):
+            coin = item["item"]
+            symbol = coin["symbol"].upper()
+            coin_id = coin.get("id", "")
+            icon = get_coin_icon(coin_id, symbol)
+            rank = coin.get("market_cap_rank", "?")
+            msg += f"{idx+1}. {icon} <b>{symbol}</b> (Rank #{rank})\n"
 
         await update.message.reply_html(msg)
 
@@ -600,7 +677,22 @@ class TelegramBot:
             await update.message.reply_text("❌ Invalid price or range format")
             return
 
-        trade_type = "futures" if len(args) > 3 and args[3].lower() in ("futures", "future", "f") else "spot"
+        trade_type = "spot"
+        leverage = None
+        
+        for arg in args[3:]:
+            arg_lower = arg.lower()
+            if arg_lower in ("futures", "future", "f"):
+                trade_type = "futures"
+            elif arg_lower.startswith("l") and arg_lower[1:].isdigit():
+                leverage = int(arg_lower[1:])
+                trade_type = "futures"  # Leverage implies futures
+
+        if trade_type == "futures" and leverage is None:
+            from config import FUTURES_LEVERAGE
+            leverage = FUTURES_LEVERAGE
+        elif leverage is None:
+            leverage = 1
 
         # Search for the coin
         search = await self.coingecko.search_coin(coin_query)
@@ -617,9 +709,9 @@ class TelegramBot:
         current_price = data[0].get("current_price", 0) if data else 0
 
         # Open trade
-        await self.db.open_trade(coin_id, search.get("symbol", coin_query), entry_price, price_range, trade_type)
+        await self.db.open_trade(coin_id, search.get("symbol", coin_query), entry_price, price_range, trade_type, leverage=leverage)
 
-        label = "⚡ FUTURES" if trade_type == "futures" else "📈 SPOT"
+        label = f"⚡ FUTURES ({leverage}x)" if trade_type == "futures" else "📈 SPOT"
         pnl_now = current_price - entry_price if current_price else 0
         pnl_emoji = "🟢" if pnl_now >= 0 else "🔴"
 
@@ -680,7 +772,19 @@ class TelegramBot:
         pnl = current_price - entry if current_price else 0
         pnl_pct = (pnl / entry * 100) if entry else 0
         trade_type = trade.get("trade_type", "spot")
-        label = "⚡ FUTURES" if trade_type == "futures" else "📈 SPOT"
+        leverage = trade.get("leverage", 1)
+        label = f"⚡ FUTURES ({leverage}x)" if trade_type == "futures" else "📈 SPOT"
+
+        if trade_type == "futures":
+            pnl_pct *= leverage
+
+        invest_amt = trade.get("amount_invested")
+        if invest_amt:
+            pnl_dollars = invest_amt * (pnl_pct / 100)
+            pnl_str = f"${abs(pnl_dollars):,.2f}"
+        else:
+            pnl_dollars = pnl
+            pnl_str = f"${abs(pnl_dollars):,.4f} per coin"
 
         # Close trade
         await self.db.close_trade(coin_id)
@@ -694,9 +798,9 @@ class TelegramBot:
 
         msg = (
             f"✅ <b>{label} Trade Closed — {symbol}</b>\n\n"
-            f"💰 Entry: ${entry:,.2f}\n"
-            f"💰 Exit: ${current_price:,.2f}\n"
-            f"{emoji} <b>Result: {result} ${abs(pnl):,.2f} ({pnl_pct:+.1f}%)</b>\n\n"
+            f"💰 Entry: ${entry:,.4f}\n"
+            f"💰 Exit: ${current_price:,.4f}\n"
+            f"{emoji} <b>Result: {result} {pnl_str} ({pnl_pct:+.1f}%)</b>\n\n"
             f"🔕 Alerts stopped for this trade."
         )
         await update.message.reply_html(msg)
@@ -732,25 +836,38 @@ class TelegramBot:
             if current:
                 pnl = current - entry
                 pnl_pct = (pnl / entry * 100) if entry else 0
-                total_pnl += pnl
+                trade_type = trade.get("trade_type", "spot")
+                leverage = trade.get("leverage", 1)
+
+                if trade_type == "futures":
+                    pnl_pct *= leverage
+
+                invest_amt = trade.get("amount_invested")
+                if invest_amt:
+                    pnl_dollars = invest_amt * (pnl_pct / 100)
+                    total_pnl += pnl_dollars
+                    pnl_text = f"${pnl_dollars:+,.2f} ({pnl_pct:+.1f}%)"
+                else:
+                    total_pnl += 0  # Cannot reliably track total without investments
+                    pnl_text = f"{pnl_pct:+.1f}% (${pnl:+.4f}/c)"
                 emoji = "🟢" if pnl >= 0 else "🔴"
-                pnl_text = f"${pnl:+,.2f} ({pnl_pct:+.1f}%)"
             else:
                 emoji = "❓"
                 pnl_text = "(price unavailable)"
 
-            label = "⚡F" if trade_type == "futures" else "📈S"
+            label = f"⚡F({leverage}x)" if trade_type == "futures" else "📈S"
             msg += (
                 f"{emoji} {label} <b>{symbol}</b>\n"
-                f"   Entry: ${entry:,.2f} | Now: ${current:,.2f}\n"
+                f"   Entry: ${entry:,.4f} | Now: ${current:,.4f}\n"
                 f"   P&L: <b>{pnl_text}</b>\n"
-                f"   Range: ${rng:,.2f} | Target: ${entry+rng:,.2f}\n\n"
+                f"   Range: ${rng:,.4f} | Target: ${entry+rng:,.4f}\n\n"
             )
 
         total_emoji = "🟢" if total_pnl >= 0 else "🔴"
         msg += (
             f"────────────────────\n"
-            f"{total_emoji} Total P&L: <b>${total_pnl:+,.2f}</b>"
+            f"{total_emoji} Total Tracked P&L: <b>${total_pnl:+,.2f}</b>\n"
+            f"<i>(Only includes trades with an investment amount)</i>"
         )
         await update.message.reply_html(msg)
 
@@ -808,17 +925,18 @@ class TelegramBot:
         rsi_signal = ""
         if rsi is not None:
             if rsi < 30:
-                rsi_text = f"{rsi}"
+                rsi_text = f"<b>{rsi}</b>"
                 rsi_signal = " (⚡ OVERSOLD)"
             elif rsi > 70:
-                rsi_text = f"{rsi}"
+                rsi_text = f"<b>{rsi}</b>"
                 rsi_signal = " (🔥 OVERBOUGHT)"
             else:
                 rsi_text = f"{rsi}"
                 rsi_signal = " (Neutral)"
 
+        icon = get_coin_icon(coin_id, coin_symbol)
         msg = (
-            f"🔎 <b>Deep Analysis: {coin_name} ({coin_symbol})</b>\n"
+            f"🔎 <b>Deep Analysis: {icon} {coin_name} ({coin_symbol})</b>\n"
             f"📊 Rank: #{rank}\n\n"
             f"💰 <b>Price: {format_number(price)}</b>\n"
             f"{trend_1h} 1h: {change_1h:+.2f}%\n"
@@ -832,9 +950,36 @@ class TelegramBot:
             f"📊 Vol/MCap: {(volume/mcap*100) if mcap else 0:.2f}%\n\n"
             f"📊 <b>RSI(14): {rsi_text}{rsi_signal}</b>"
         )
+
+        # 4b. Profit label
+        label, score, label_reasons = Analyzer.calculate_profit_label(
+            coin, rsi=rsi, chart_prices=chart_data
+        )
+        msg += f"\n\n🏷️ <b>Profit Signal: {label} ({score}/10)</b>"
+        if label_reasons:
+            for r in label_reasons[:4]:
+                msg += f"\n  {r}"
+
         await reply_func(msg)
 
-        # 5. AI deep analysis
+        # 5. Send chart image
+        if self.chart_generator and chart_data:
+            try:
+                ohlcv = await self.coingecko.get_coin_ohlc(coin_id, days=14)
+                if ohlcv:
+                    rsi_series = self.chart_generator.calculate_rsi_series(
+                        [p[4] for p in ohlcv] if ohlcv else []
+                    )
+                    chart_path = self.chart_generator.generate_candlestick(
+                        ohlcv, coin_symbol, coin_name, days=14,
+                        sma_periods=[20, 50], rsi_data=rsi_series
+                    )
+                    if chart_path:
+                        await self._send_photo(chart_path)
+            except Exception as e:
+                logger.error(f"Chart generation failed: {e}")
+
+        # 6. AI deep analysis
         if self.ai_analyzer and self.ai_analyzer.is_configured():
             ai = await self.ai_analyzer.analyze_specific_coin(coin, chart_data, rsi)
             if ai:
@@ -844,6 +989,33 @@ class TelegramBot:
                 "💡 Set GROQ_API_KEY in config.py for AI-powered insights!\n"
                 "Get free key: https://console.groq.com/keys"
             )
+
+    async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/scan — Force an immediate market scan for buy opportunities."""
+        await update.message.reply_text("🔎 Scanning top 50 coins for Buy Opportunities...\n(This ignores the strict -3% drop condition)")
+        
+        market_data = await self.coingecko.get_top_coins(50)
+        from analyzer import Analyzer
+        analyzer = Analyzer(self.db)
+        
+        opps = await analyzer.find_buy_opportunities(
+            market_data, self.coingecko, force_scan=True
+        )
+        
+        if not opps:
+            await update.message.reply_text("❌ No actionable buy opportunities found right now, even with relaxed filters.")
+            return
+            
+        await update.message.reply_text(f"✅ Found {min(len(opps), 3)} potential setups:")
+        
+        for opp in opps[:3]:
+            ai_analysis = None
+            if self.ai_analyzer and self.ai_analyzer.is_configured():
+                # Prevent telegram spam by adding slight delay
+                import asyncio
+                await asyncio.sleep(1)
+                ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
+            await self.send_buy_suggestion(opp, ai_analysis)
 
     async def cmd_analyze_coin(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /analyze <coin> command."""
@@ -864,8 +1036,252 @@ class TelegramBot:
         """Handle any text message as a coin name to analyze."""
         text = update.message.text.strip()
         if not text or len(text) > 50:
-            return  # Ignore empty or very long messages
-
+            return
         async def reply(text):
             await update.message.reply_html(text)
         await self._analyze_coin(text, reply)
+
+    # ─── Photo Sending Helper ────────────────────────────────
+
+    async def _send_photo(self, photo_path, caption=None):
+        """Send a photo to the configured chat."""
+        try:
+            with open(photo_path, 'rb') as photo:
+                await self.app.bot.send_photo(
+                    chat_id=self.chat_id, photo=photo,
+                    caption=caption, parse_mode="HTML"
+                )
+        except Exception as e:
+            logger.error(f"Failed to send photo: {e}")
+
+    # ─── /chart Command ──────────────────────────────────────
+
+    async def cmd_chart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/chart <coin> [days] — Send candlestick chart with indicators."""
+        if not self.chart_generator:
+            await update.message.reply_text("❌ Chart module not available.")
+            return
+        if not context.args:
+            await update.message.reply_html(
+                "Usage: /chart &lt;coin&gt; [days]\nExample: /chart bitcoin 7"
+            )
+            return
+
+        coin_query = context.args[0].lower()
+        days = int(context.args[1]) if len(context.args) > 1 else 7
+        days = max(1, min(365, days))
+
+        await update.message.reply_text(f"📊 Generating {days}-day chart...")
+
+        search = await self.coingecko.search_coin(coin_query)
+        if not search:
+            await update.message.reply_text(f"❌ Coin '{coin_query}' not found")
+            return
+
+        coin_id = search["id"]
+        symbol = search.get("symbol", coin_query).upper()
+        name = search.get("name", coin_query)
+
+        ohlcv = await self.coingecko.get_coin_ohlc(coin_id, days=days)
+        if not ohlcv or len(ohlcv) < 5:
+            await update.message.reply_text("❌ Not enough data for chart")
+            return
+
+        closes = [p[4] for p in ohlcv]
+        rsi_series = self.chart_generator.calculate_rsi_series(closes)
+
+        chart_path = self.chart_generator.generate_candlestick(
+            ohlcv, symbol, name, days=days,
+            sma_periods=[20, 50] if len(ohlcv) >= 50 else [20] if len(ohlcv) >= 20 else None,
+            rsi_data=rsi_series if rsi_series else None,
+        )
+
+        if chart_path:
+            with open(chart_path, 'rb') as photo:
+                await update.message.reply_photo(photo=photo)
+        else:
+            await update.message.reply_text("❌ Chart generation failed")
+
+    # ─── /backtest Command ───────────────────────────────────
+
+    async def cmd_backtest(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/backtest <coin> <strategy> [days] — Backtest a strategy."""
+        if not self.backtester:
+            await update.message.reply_text("❌ Backtest module not available.")
+            return
+        if len(context.args) < 2:
+            strategies = "\n".join(f"  <b>{k}</b>: {v}" for k, v in self.backtester.STRATEGIES.items())
+            await update.message.reply_html(
+                f"Usage: /backtest &lt;coin&gt; &lt;strategy&gt; [days]\n\n"
+                f"<b>Strategies:</b>\n{strategies}\n\n"
+                f"Example: /backtest bitcoin rsi 30"
+            )
+            return
+
+        coin_query = context.args[0].lower()
+        strategy = context.args[1].lower()
+        days = int(context.args[2]) if len(context.args) > 2 else BACKTEST_DEFAULT_DAYS
+        days = max(7, min(BACKTEST_MAX_DAYS, days))
+
+        if strategy not in self.backtester.STRATEGIES:
+            await update.message.reply_text(f"❌ Unknown strategy. Use: {', '.join(self.backtester.STRATEGIES.keys())}")
+            return
+
+        await update.message.reply_text(f"📊 Backtesting {strategy} on {coin_query} ({days} days)...")
+
+        search = await self.coingecko.search_coin(coin_query)
+        if not search:
+            await update.message.reply_text(f"❌ Coin '{coin_query}' not found")
+            return
+
+        coin_id = search["id"]
+        symbol = search.get("symbol", coin_query).upper()
+        name = search.get("name", coin_query)
+
+        chart_data = await self.coingecko.get_coin_chart(coin_id, days=days)
+        if not chart_data or len(chart_data) < 20:
+            await update.message.reply_text("❌ Not enough historical data")
+            return
+
+        if strategy == "rsi":
+            result = self.backtester.run_rsi_strategy(chart_data)
+        elif strategy == "ma":
+            result = self.backtester.run_ma_strategy(chart_data)
+        elif strategy == "volume":
+            ohlcv = await self.coingecko.get_coin_ohlc(coin_id, days=days)
+            volumes = [p[5] for p in ohlcv] if ohlcv and len(ohlcv[0]) > 5 else []
+            if not volumes:
+                await update.message.reply_text("❌ No volume data for this strategy")
+                return
+            result = self.backtester.run_volume_strategy(chart_data[:len(volumes)], volumes)
+        else:
+            result = {"error": "Unknown strategy"}
+
+        msg = self.backtester.format_result(result, name, symbol, days)
+        await update.message.reply_html(msg)
+
+        if self.db and "error" not in result:
+            await self.db.save_backtest(coin_id, strategy, days, json.dumps(result))
+
+    # ─── /setalert Command ───────────────────────────────────
+
+    async def cmd_setalert(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/setalert <coin> <type> <value> — Set a smart alert."""
+        if len(context.args) < 3:
+            await update.message.reply_html(
+                "🔔 <b>Set Smart Alert:</b>\n\n"
+                "<b>Types:</b>\n"
+                "  price_above / price_below — Price threshold\n"
+                "  rsi_oversold / rsi_overbought — RSI level\n"
+                "  volume_spike — Volume multiplier (e.g. 3 = 3x avg)\n"
+                "  ma_cross — MA crossover (fast,slow periods)\n\n"
+                "<b>Examples:</b>\n"
+                "/setalert bitcoin price_above 70000\n"
+                "/setalert solana rsi_oversold 25\n"
+                "/setalert ethereum volume_spike 3"
+            )
+            return
+
+        coin_query = context.args[0].lower()
+        alert_type = context.args[1].lower()
+        try:
+            threshold = float(context.args[2])
+        except ValueError:
+            await update.message.reply_text("❌ Invalid threshold value")
+            return
+
+        from smart_alerts import SmartAlerts, VALID_ALERT_TYPES
+        if alert_type not in VALID_ALERT_TYPES:
+            await update.message.reply_text(f"❌ Invalid type. Use: {', '.join(VALID_ALERT_TYPES)}")
+            return
+
+        search = await self.coingecko.search_coin(coin_query)
+        if not search:
+            await update.message.reply_text(f"❌ Coin '{coin_query}' not found")
+            return
+
+        coin_id = search["id"]
+        symbol = search.get("symbol", coin_query).upper()
+        extra = context.args[3] if len(context.args) > 3 else ""
+
+        await self.db.add_smart_alert(coin_id, alert_type, threshold, extra)
+        await update.message.reply_html(
+            f"✅ Alert set!\n"
+            f"🪙 {symbol} — {alert_type.replace('_', ' ').title()}: {threshold}\n"
+            f"Use /myalerts to view all alerts"
+        )
+
+    # ─── /myalerts Command ───────────────────────────────────
+
+    async def cmd_myalerts(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/myalerts — View active smart alerts."""
+        alerts = await self.db.get_active_smart_alerts()
+        from smart_alerts import SmartAlerts
+        msg = SmartAlerts.format_alert_list(alerts)
+        await update.message.reply_html(msg)
+
+    # ─── /delalert Command ───────────────────────────────────
+
+    async def cmd_delalert(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/delalert <id> — Delete a smart alert."""
+        if not context.args:
+            await update.message.reply_html("Usage: /delalert &lt;id&gt;")
+            return
+        try:
+            alert_id = int(context.args[0])
+        except ValueError:
+            await update.message.reply_text("❌ Invalid alert ID")
+            return
+        await self.db.delete_smart_alert(alert_id)
+        await update.message.reply_text(f"✅ Alert #{alert_id} deleted")
+
+    # ─── /risk Command ───────────────────────────────────────
+
+    async def cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/risk <coin> — Risk analysis + position sizing."""
+        if not self.risk_manager:
+            await update.message.reply_text("❌ Risk module not available.")
+            return
+        if not context.args:
+            await update.message.reply_html("Usage: /risk &lt;coin&gt;\nExample: /risk solana")
+            return
+
+        coin_query = context.args[0].lower()
+        await update.message.reply_text(f"🛡️ Analyzing risk for {coin_query}...")
+
+        search = await self.coingecko.search_coin(coin_query)
+        if not search:
+            await update.message.reply_text(f"❌ Coin '{coin_query}' not found")
+            return
+
+        coin_id = search["id"]
+        data = await self.coingecko.get_prices([coin_id])
+        if not data:
+            await update.message.reply_text("❌ Failed to fetch data")
+            return
+
+        coin = data[0]
+        chart_data = await self.coingecko.get_coin_chart(coin_id, days=14)
+        from analyzer import Analyzer
+        rsi = Analyzer.calculate_rsi(chart_data) if chart_data else None
+
+        risk_result = self.risk_manager.calculate_risk_score(coin, rsi)
+
+        # Position sizing based on portfolio value
+        portfolio = await self.db.get_portfolio() if self.db else []
+        portfolio_value = 1000  # default
+        if portfolio:
+            price_map = {c["id"]: c.get("current_price", 0) for c in data}
+            portfolio_value = sum(
+                p["amount"] * price_map.get(p["coin_id"], 0) for p in portfolio
+            ) or 1000
+
+        price = coin.get("current_price", 0)
+        sl_price, tp_price = self.risk_manager.calculate_sl_tp(price)
+        position_info = self.risk_manager.calculate_position_size(
+            portfolio_value, price, sl_price
+        )
+
+        msg = self.risk_manager.format_risk_analysis(coin, risk_result, position_info)
+        await update.message.reply_html(msg)
+

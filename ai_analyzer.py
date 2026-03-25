@@ -12,7 +12,8 @@ import logging
 from config import (
     GROQ_API_KEY, GROQ_MODEL, GROQ_API_URL,
     OPENROUTER_API_KEY, OPENROUTER_MODEL, OPENROUTER_API_URL,
-    CEREBRAS_API_KEY, CEREBRAS_MODEL, CEREBRAS_API_URL
+    CEREBRAS_API_KEY, CEREBRAS_MODEL, CEREBRAS_API_URL,
+    GEMINI_API_KEY, GEMINI_API_URL
 )
 
 logger = logging.getLogger("crypto.ai")
@@ -21,7 +22,9 @@ SYSTEM_PROMPT = (
     "You are an expert crypto market analyst with 10+ years experience. "
     "Give concise, actionable insights. Use emojis for clarity. "
     "Always include risk warnings. "
-    "Format with bullet points for readability."
+    "Format with bullet points for readability. "
+    "CRITICAL INSTRUCTION: If you have web search enabled, ALWAYS pull and cross-reference real-time live data from tools like "
+    "Glassnode, CryptoQuant, CoinGlass, Santiment, DeFiLlama, Dune Analytics, or Messari."
 )
 
 
@@ -30,6 +33,7 @@ class AIAnalyzer:
         self.groq_key = GROQ_API_KEY
         self.openrouter_key = OPENROUTER_API_KEY
         self.cerebras_key = CEREBRAS_API_KEY
+        self.gemini_key = GEMINI_API_KEY
         self.session = None
 
     async def _ensure_session(self):
@@ -41,11 +45,11 @@ class AIAnalyzer:
             await self.session.close()
 
     def is_configured(self):
-        return bool(self.groq_key or self.openrouter_key or self.cerebras_key)
+        return bool(self.groq_key or self.openrouter_key or self.cerebras_key or self.gemini_key)
 
     # ─── Generic OpenAI-compatible query ─────────────────────
 
-    async def _query_openai_compat(self, api_url, api_key, model, prompt, max_tokens=500, extra_headers=None):
+    async def _query_openai_compat(self, api_url, api_key, model, prompt, max_tokens=500, extra_headers=None, retries=3):
         """Query any OpenAI-compatible chat completions API."""
         if not api_key:
             return None
@@ -68,26 +72,37 @@ class AIAnalyzer:
             "temperature": 0.3,
         }
 
-        try:
-            async with self.session.post(
-                api_url, headers=headers, json=payload,
-                timeout=aiohttp.ClientTimeout(total=60)
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        return choices[0].get("message", {}).get("content", "")
-                elif resp.status == 429:
-                    logger.warning(f"Rate limited on {model}, skipping")
-                    return None
-                else:
-                    error = await resp.text()
-                    logger.error(f"AI API error {resp.status} ({model}): {error[:200]}")
-                    return None
-        except Exception as e:
-            logger.error(f"AI API request failed ({model}): {e}")
-            return None
+        for attempt in range(retries):
+            try:
+                async with self.session.post(
+                    api_url, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=45)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            return choices[0].get("message", {}).get("content", "")
+                    elif resp.status == 429:
+                        logger.warning(f"Rate limited on {model}, attempt {attempt+1}/{retries}")
+                        if attempt < retries - 1:
+                            import asyncio
+                            await asyncio.sleep(4 * (attempt + 1))
+                            continue
+                        logger.warning(f"Rate limited on {model}, skipping")
+                        return None
+                    else:
+                        error = await resp.text()
+                        logger.error(f"AI API error {resp.status} ({model}): {error[:200]}")
+                        return None
+            except Exception as e:
+                logger.error(f"AI API request failed ({model}) attempt {attempt+1}: {e}")
+                if attempt < retries - 1:
+                    import asyncio
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None
 
     # ─── Individual engine queries ────────────────────────────
 
@@ -107,23 +122,132 @@ class AIAnalyzer:
             CEREBRAS_API_URL, self.cerebras_key, CEREBRAS_MODEL, prompt, max_tokens
         )
 
+    async def _query_gemini(self, prompt, max_tokens=800, retries=3):
+        """Query Google Gemini API."""
+        if not self.gemini_key:
+            return None
+
+        await self._ensure_session()
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": self.gemini_key
+        }
+
+        # Combine system and user prompt for Gemini
+        full_prompt = f"{SYSTEM_PROMPT}\n\nTask: {prompt}"
+
+        payload = {
+            "contents": [
+                {
+                    "parts": [{"text": full_prompt}]
+                }
+            ],
+            "tools": [{"googleSearch": {}}]
+        }
+
+        for attempt in range(retries):
+            try:
+                async with self.session.post(
+                    GEMINI_API_URL, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=45)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            if parts:
+                                return parts[0].get("text", "")
+                    elif resp.status == 429:
+                        logger.warning(f"Rate limited on Gemini, attempt {attempt+1}/{retries}")
+                        if attempt < retries - 1:
+                            await asyncio.sleep(4 * (attempt + 1))
+                            continue
+                        logger.warning("Rate limited on Gemini, skipping")
+                        return None
+                    else:
+                        error = await resp.text()
+                        logger.error(f"AI API error {resp.status} (Gemini): {error[:200]}")
+                        return None
+            except Exception as e:
+                logger.error(f"AI API request failed (Gemini) attempt {attempt+1}: {e}")
+                if attempt < retries - 1:
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None
+
     # ─── Smart Query (try all engines with fallback) ─────────
 
     async def _query(self, prompt, max_tokens=500, prefer_deep=False):
         """Query AI with automatic fallback: try best engine first, then fallback."""
         if prefer_deep:
-            # For deep analysis: OpenRouter (DeepSeek) → Cerebras → Groq
-            for fn in [self._query_openrouter, self._query_cerebras, self._query_groq]:
+            # For deep analysis: OpenRouter → Gemini → Cerebras → Groq
+            for fn in [self._query_openrouter, self._query_gemini, self._query_cerebras, self._query_groq]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
         else:
-            # For fast updates: Groq → Cerebras → OpenRouter
-            for fn in [self._query_groq, self._query_cerebras, self._query_openrouter]:
+            # For fast updates: Gemini → Groq → Cerebras → OpenRouter
+            for fn in [self._query_gemini, self._query_groq, self._query_cerebras, self._query_openrouter]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
         return None
+
+    async def _query_consensus(self, prompt, max_tokens=1000):
+        """Query all configuring AI engines concurrently and synthesize a consensus."""
+        import asyncio
+        tasks = []
+        names = []
+
+        if self.gemini_key:
+            tasks.append(self._query_gemini(prompt, max_tokens//2))
+            names.append("Gemini 1.5")
+        if self.openrouter_key:
+            tasks.append(self._query_openrouter(prompt, max_tokens//2))
+            names.append("DeepSeek V3")
+        if self.cerebras_key:
+            tasks.append(self._query_cerebras(prompt, max_tokens//2))
+            names.append("Llama 3.3 (Cerebras)")
+        if self.groq_key:
+            tasks.append(self._query_groq(prompt, max_tokens//2))
+            names.append("Llama 3.3 (Groq)")
+
+        if not tasks:
+            return None
+
+        # Run all queries concurrently
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        valid_responses = []
+        for name, res in zip(names, results):
+            if isinstance(res, Exception) or not res:
+                continue
+            valid_responses.append(f"--- {name} Analysis ---\n{res.strip()}\n")
+
+        if not valid_responses:
+            return None
+            
+        if len(valid_responses) == 1:
+            return valid_responses[0]  # No consensus needed if only 1 succeeded
+
+        # Synthesize consensus using the most reliable/fastest agent (Gemini or OpenRouter/DeepSeek)
+        # Note: We request a specific format highlighting consensus
+        synthesis_prompt = (
+            "You are an expert AI Crypto Consensus Engine.\n"
+            "Below are independent analyses from multiple different top-tier AI models analyzing the same cryptocurrency data.\n"
+            "Read all of them, synthesize their findings, and produce ONE unified, highly accurate Master Analysis.\n"
+            "Crucially, highlight areas where the models AGREE (Consensus) and where they DISAGREE (Divergence).\n\n"
+            f"=== INDEPENDENT ANALYSES ===\n"
+            + "\n".join(valid_responses) +
+            "\n=== END ANALYSES ===\n\n"
+            "Provide the final Master Analysis using clear markdown, emojis, and bullet points. "
+            "Keep it highly actionable and authoritative. ⚠️ Always end with a risk disclaimer."
+        )
+
+        return await self._query(synthesis_prompt, max_tokens=max_tokens, prefer_deep=True)
+
 
     # ─── Analysis Methods ────────────────────────────────────
 
@@ -283,33 +407,45 @@ Provide:
             recent = chart_prices[-10:]
             price_history = f"Recent prices: {', '.join(f'${p:,.2f}' for p in recent)}"
 
-        prompt = f"""Give a DEEP, COMPREHENSIVE analysis of this cryptocurrency:
+        prompt = f"""Analyze the following data and give a high-accuracy short-term prediction (1h–24h) for {name} ({symbol}):
 
-📊 {name} ({symbol}) — Rank #{rank}
-💰 Price: ${price:,.6f}
-📈 1h: {change_1h:+.1f}% | 24h: {change_24h:+.1f}% | 7d: {change_7d:+.1f}%
-🔝 24h High: ${high_24h:,.6f} | Low: ${low_24h:,.6f}
-🏆 ATH: ${ath:,.6f} ({ath_change:+.1f}% from ATH)
-🏦 MCap: ${mcap/1e9:.2f}B | Volume: ${volume/1e6:.1f}M
-📊 Vol/MCap: {(volume/mcap*100) if mcap else 0:.2f}%
-📊 RSI(14): {rsi if rsi else 'N/A'}
+DATA:
+Current price: ${price:,.6f}
+24h High/Low: ${high_24h:,.6f} / ${low_24h:,.6f}
+1h / 24h / 7d Change: {change_1h:+.1f}% | {change_24h:+.1f}% | {change_7d:+.1f}%
+Volume: ${volume/1e6:.1f}M
+Market Cap: ${mcap/1e9:.2f}B
+RSI (14 Daily): {rsi if rsi else 'N/A'}
 {price_history}
 
-Provide COMPREHENSIVE analysis:
-1. 📊 Sentiment: Bullish / Bearish / Neutral with reasoning
-2. 📈 Technical Analysis:
-   - Support & resistance levels
-   - Trend direction (short/medium/long)
-   - RSI interpretation
-3. 💡 Trading Recommendation:
-   - Action: BUY / SELL / HOLD / WAIT
-   - Entry price range
-   - Target price (short & medium term)
-   - Stop-loss level
-4. ⚡ Key catalysts & risks
-5. 🎯 Overall Score: X/10
-6. 📅 24h Prediction: UP or DOWN and why
+*Note: Use your Web Search tools to look up the LIVE 5m/15m/1h RSI, EMA (20, 50, 200), Support/Resistance, BTC Trend, Funding Rate, Open Interest, and Exchange Inflow/Outflow to complete the analysis!*
 
-⚠️ NOT financial advice. DYOR."""
+TASK:
+1. Predict direction (UP / DOWN / SIDEWAYS)
+2. Give confidence level (%)
+3. Provide ENTRY price
+4. Provide STOP LOSS
+5. Provide TAKE PROFIT levels (TP1, TP2, TP3)
+6. Explain reasoning briefly like a pro trader
 
-        return await self._query(prompt, max_tokens=1000, prefer_deep=True)
+Be precise. Avoid generic answers. Think step-by-step."""
+
+        return await self._query_consensus(prompt, max_tokens=1000)
+
+    async def analyze_quick_direction(self, coin_data):
+        """Very fast consensus prediction for Target Hit alerts."""
+        name = coin_data.get("name", "Unknown")
+        symbol = coin_data.get("symbol", "???").upper()
+        price = coin_data.get("current_price", 0)
+        change_1h = coin_data.get("price_change_percentage_1h_in_currency", 0) or 0
+        change_24h = coin_data.get("price_change_percentage_24h_in_currency", 0) or 0
+        volume = coin_data.get("total_volume", 0)
+        
+        prompt = f"""You are an elite crypto trading AI. Our Take-Profit target for {name} ({symbol}) just hit at ${price:,.4f}.
+Change 1h: {change_1h:+.1f}% | 24h: {change_24h:+.1f}%
+Volume: ${volume/1e6:.1f}M
+
+Provide a 2-sentence prediction: Will it keep going UP, or reverse DOWN?
+End your response with a clear '🔮 **PREDICTION: UP**' or '🔮 **PREDICTION: DOWN**'."""
+
+        return await self._query_consensus(prompt, max_tokens=150)
