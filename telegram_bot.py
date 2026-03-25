@@ -917,25 +917,25 @@ class TelegramBot:
         dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
         label = f"⚡ FUTURES ({leverage}x) {dir_label}" if trade_type == "futures" else "📈 SPOT"
         
-        if current_price:
-            pnl_now = (entry_price - current_price) if direction == "short" else (current_price - entry_price)
-        else:
-            pnl_now = 0
-            
-        pnl_emoji = "🟢" if pnl_now >= 0 else "🔴"
+        pnl_pct = 0
+        if current_price and entry_price:
+            pnl_raw = (entry_price - current_price) if direction == "short" else (current_price - entry_price)
+            pnl_pct = (pnl_raw / entry_price * 100)
+            if trade_type == "futures":
+                pnl_pct *= leverage
         
-        target_price = entry_price - price_range if direction == "short" else entry_price + price_range
-        loss_price = entry_price + price_range if direction == "short" else entry_price - price_range
+        pnl_emoji = "🟢" if pnl_pct >= 0 else "🔴"
+
+        dir_short = "S" if direction == "short" else "L"
+        compact_label = f"⚡F({leverage}x){dir_short}" if trade_type == "futures" else "📈S"
 
         msg = (
-            f"✅ <b>{label} Trade Opened — {name} ({symbol})</b>\n\n"
-            f"💰 Entry: <b>${entry_price:,.2f}</b>\n"
-            f"🎯 Range: <b>${price_range:,.2f}</b>\n"
-            f"🟢 Profit Target: ${target_price:,.2f}\n"
-            f"🔴 Max Loss: ${loss_price:,.2f}\n"
+            f"✅ <b>{compact_label} Trade Opened — {name} ({symbol}/USDT)</b>\n\n"
+            f"   Entry: <b>${entry_price:,.2f}</b>\n"
+            f"   Range: <b>${price_range:,.2f}</b>\n"
         )
         if current_price:
-            msg += f"\n{pnl_emoji} Current: ${current_price:,.2f} (P&L: ${pnl_now:+,.2f})\n"
+            msg += f"   {pnl_emoji} Now: ${current_price:,.2f} | P&L: <b>{pnl_pct:+.1f}%</b>\n"
 
         msg += (
             f"\n🔔 You'll get live P&L alerts every 2 min\n"
