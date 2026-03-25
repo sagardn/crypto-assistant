@@ -191,7 +191,7 @@ class RiskManager:
         if not trades:
             return []
 
-        price_map = {c["id"]: c.get("current_price", 0) for c in market_data if c.get("current_price")}
+        price_map = {c.get("id", c.get("symbol", "")): c.get("current_price", 0) for c in market_data if c.get("current_price")}
         triggered = []
 
         for trade in trades:
