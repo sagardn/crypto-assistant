@@ -914,14 +914,13 @@ class TelegramBot:
         data = await self.coingecko.get_prices([coin_id])
         current_price = data[0].get("current_price", 0) if data else 0
 
-        # Fat-Finger Safety Check (Preventing +/- 35,000% P&L maths)
+        # Fat-Finger Warning (soft check — prices move, trades can be registered late)
         if current_price > 0 and abs(current_price - entry_price) / current_price > 0.5:
             await update.message.reply_html(
-                f"❌ <b>Input Error:</b> Your entry price (${entry_price}) is >50% away from the actual market price (${current_price}).\n\n"
-                f"Did you swap your <b>price</b> and <b>range</b> targets by accident?\n"
-                f"<i>Format: /buy [coin] [price] [range]</i>"
+                f"⚠️ <b>Warning:</b> Your entry price (${entry_price}) is >50% away from the current market price (${current_price}).\n"
+                f"<i>Make sure you didn't swap price and range. Format: /buy [coin] [price] [range]</i>\n\n"
+                f"✅ Trade will still be registered with your entry price."
             )
-            return
 
         # Open trade
         await self.db.open_trade(
