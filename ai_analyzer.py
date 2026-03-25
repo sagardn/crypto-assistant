@@ -14,7 +14,8 @@ from config import (
     GROQ_API_KEY, GROQ_MODEL, GROQ_API_URL,
     OPENROUTER_API_KEY, OPENROUTER_MODEL, OPENROUTER_API_URL,
     CEREBRAS_API_KEY, CEREBRAS_MODEL, CEREBRAS_API_URL,
-    GEMINI_API_KEY, GEMINI_API_URL
+    GEMINI_API_KEY, GEMINI_API_URL,
+    NVIDIA_API_KEY, NVIDIA_MODEL, NVIDIA_API_URL
 )
 
 logger = logging.getLogger("crypto.ai")
@@ -35,6 +36,7 @@ class AIAnalyzer:
         self.openrouter_key = OPENROUTER_API_KEY
         self.cerebras_key = CEREBRAS_API_KEY
         self.gemini_key = GEMINI_API_KEY
+        self.nvidia_key = NVIDIA_API_KEY
         self.session = None
 
     async def _ensure_session(self):
@@ -46,7 +48,7 @@ class AIAnalyzer:
             await self.session.close()
 
     def is_configured(self):
-        return bool(self.groq_key or self.openrouter_key or self.cerebras_key or self.gemini_key)
+        return bool(self.groq_key or self.openrouter_key or self.cerebras_key or self.gemini_key or self.nvidia_key)
 
     # ─── Generic OpenAI-compatible query ─────────────────────
 
@@ -178,19 +180,80 @@ class AIAnalyzer:
                 return None
         return None
 
+    async def _query_nvidia(self, prompt, max_tokens=8192):
+        if not self.nvidia_key:
+            return None
+
+        await self._ensure_session()
+        headers = {
+            "Authorization": f"Bearer {self.nvidia_key}",
+            "Content-Type": "application/json"
+        }
+        
+        payload = {
+            "model": NVIDIA_MODEL,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt}
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "chat_template_kwargs": {"thinking": True}
+        }
+        
+        for attempt in range(3):
+            try:
+                async with self.session.post(
+                    NVIDIA_API_URL, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=80)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            delta = choices[0].get("message", {})
+                            content = delta.get("content", "")
+                            reasoning = delta.get("reasoning_content", "")
+                            full = ""
+                            if reasoning:
+                                full += f"🤔 **Reasoning:**\n{reasoning}\n\n"
+                            full += content
+                            return full
+                    elif resp.status == 429:
+                        logger.warning(f"Rate limited on Nvidia, attempt {attempt+1}/3")
+                        if attempt < 2:
+                            import asyncio
+                            await asyncio.sleep(4 * (attempt + 1))
+                            continue
+                        logger.warning("Rate limited on Nvidia, skipping")
+                        return None
+                    else:
+                        error = await resp.text()
+                        logger.error(f"AI API error {resp.status} (Nvidia): {error[:200]}")
+                        return None
+            except Exception as e:
+                logger.error(f"AI API request failed (Nvidia) attempt {attempt+1}: {e}")
+                if attempt < 2:
+                    import asyncio
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None
+
     # ─── Smart Query (try all engines with fallback) ─────────
 
     async def _query(self, prompt, max_tokens=500, prefer_deep=False):
         """Query AI with automatic fallback: try best engine first, then fallback."""
         if prefer_deep:
-            # For deep analysis: OpenRouter → Gemini → Cerebras → Groq
-            for fn in [self._query_openrouter, self._query_gemini, self._query_cerebras, self._query_groq]:
+            # For deep analysis: Nvidia → OpenRouter → Gemini → Cerebras → Groq
+            for fn in [self._query_nvidia, self._query_openrouter, self._query_gemini, self._query_cerebras, self._query_groq]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
         else:
-            # For fast updates: Gemini → Groq → Cerebras → OpenRouter
-            for fn in [self._query_gemini, self._query_groq, self._query_cerebras, self._query_openrouter]:
+            # For fast updates: Nvidia → Gemini → Groq → Cerebras → OpenRouter
+            for fn in [self._query_nvidia, self._query_gemini, self._query_groq, self._query_cerebras, self._query_openrouter]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
@@ -202,12 +265,15 @@ class AIAnalyzer:
         tasks = []
         names = []
 
+        if self.nvidia_key:
+            tasks.append(self._query_nvidia(prompt, max_tokens))
+            names.append("Nvidia DeepSeek V3")
         if self.gemini_key:
             tasks.append(self._query_gemini(prompt, max_tokens//2))
             names.append("Gemini 1.5")
         if self.openrouter_key:
             tasks.append(self._query_openrouter(prompt, max_tokens//2))
-            names.append("DeepSeek V3")
+            names.append("DeepSeek V3 (OpenRouter)")
         if self.cerebras_key:
             tasks.append(self._query_cerebras(prompt, max_tokens//2))
             names.append("Llama 3.3 (Cerebras)")

@@ -371,7 +371,7 @@ class CryptoMonitor:
             return
 
         # Build price map from market data
-        price_map = {c["id"]: c for c in market_data if c.get("current_price")}
+        price_map = {c.get("id", c.get("symbol", "")): c for c in market_data if c.get("current_price")}
         now = time.time()
 
         for trade in trades:
