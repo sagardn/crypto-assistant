@@ -89,7 +89,8 @@ class Database:
                 last_alert_time REAL DEFAULT 0,
                 opened_at REAL NOT NULL,
                 closed_at REAL DEFAULT 0,
-                highest_price REAL DEFAULT 0
+                highest_price REAL DEFAULT 0,
+                direction TEXT NOT NULL DEFAULT 'long'
             );
 
             CREATE TABLE IF NOT EXISTS smart_alerts (
@@ -118,12 +119,12 @@ class Database:
         await self.db.commit()
 
         # Safely add new columns if upgrading database
-        for col, default in [
-            ("highest_price", "0"), ("stop_loss", "0"), ("take_profit", "0"),
-            ("leverage", "1")
+        for col, col_type, default in [
+            ("highest_price", "REAL", "0"), ("stop_loss", "REAL", "0"), ("take_profit", "REAL", "0"),
+            ("leverage", "REAL", "1"), ("direction", "TEXT", "'long'"), ("exit_price", "REAL", "0")
         ]:
             try:
-                await self.db.execute(f"ALTER TABLE trades ADD COLUMN {col} REAL DEFAULT {default}")
+                await self.db.execute(f"ALTER TABLE trades ADD COLUMN {col} {col_type} DEFAULT {default}")
                 await self.db.commit()
             except sqlite3.OperationalError:
                 pass  # Column already exists
@@ -237,7 +238,7 @@ class Database:
 
     async def open_trade(self, coin_id, symbol, entry_price, price_range,
                          trade_type="spot", investment_amount=0,
-                         stop_loss=0, take_profit=0, leverage=1):
+                         stop_loss=0, take_profit=0, leverage=1, direction="long"):
         """Open a new trade position (spot or futures)."""
         # Close any existing active trade for this coin
         await self.db.execute(
@@ -247,20 +248,28 @@ class Database:
         await self.db.execute(
             """INSERT INTO trades
                (coin_id, symbol, trade_type, entry_price, price_range,
-                investment_amount, stop_loss, take_profit, leverage, is_active, opened_at, highest_price)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                investment_amount, stop_loss, take_profit, leverage, is_active, opened_at, highest_price, direction)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
             (coin_id, symbol, trade_type, entry_price, price_range,
-             investment_amount, stop_loss, take_profit, leverage, time.time(), entry_price)
+             investment_amount, stop_loss, take_profit, leverage, time.time(), entry_price, direction)
         )
         await self.db.commit()
 
-    async def close_trade(self, coin_id):
-        """Mark a trade as sold/closed."""
+    async def close_trade(self, coin_id, exit_price=0):
+        """Mark a trade as sold/closed and store exit price."""
         await self.db.execute(
-            "UPDATE trades SET is_active = 0, closed_at = ? WHERE coin_id = ? AND is_active = 1",
-            (time.time(), coin_id)
+            "UPDATE trades SET is_active = 0, closed_at = ?, exit_price = ? WHERE coin_id = ? AND is_active = 1",
+            (time.time(), exit_price, coin_id)
         )
         await self.db.commit()
+
+    async def get_closed_trades(self):
+        """Get all closed trade positions."""
+        cursor = await self.db.execute(
+            "SELECT * FROM trades WHERE is_active = 0 ORDER BY closed_at DESC"
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
 
     async def get_active_trades(self):
         """Get all open trade positions."""

@@ -50,7 +50,7 @@ class SmartAlerts:
         price_map = {}
         for coin in market_data:
             if coin.get("current_price"):
-                price_map[coin["id"]] = coin
+                price_map[coin.get("id", coin.get("symbol", ""))] = coin
 
         for alert in alerts:
             alert_id = alert["id"]

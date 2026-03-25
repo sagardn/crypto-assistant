@@ -6,6 +6,7 @@ Uses matplotlib + mplfinance for dark-themed trading terminal style charts.
 import os
 import time
 import logging
+import tempfile
 import matplotlib
 matplotlib.use('Agg')  # Non-interactive backend
 import matplotlib.pyplot as plt
@@ -33,7 +34,7 @@ GRAY = "#8b949e"
 class ChartGenerator:
 
     def __init__(self):
-        self.output_dir = "/tmp/crypto_charts"
+        self.output_dir = os.path.join(tempfile.gettempdir(), "crypto_charts")
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _apply_dark_theme(self):

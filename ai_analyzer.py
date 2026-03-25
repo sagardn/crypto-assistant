@@ -6,6 +6,7 @@ AI-powered analysis using 3 free AI APIs:
 All use OpenAI-compatible chat completions API.
 """
 
+import asyncio
 import aiohttp
 import json
 import logging
@@ -332,13 +333,22 @@ Buy Score: {opportunity['score']}/10
 Signal Reasons:
 {chr(10).join(f'- {r}' for r in opportunity['reasons'])}
 
-Provide:
-1. Quick verdict (BUY / WAIT / RISKY)
-2. Key risk factors (2-3 points)
-3. Good entry range estimate
-4. Target profit % (short term)
-5. Stop-loss suggestion
-⚠️ Not financial advice"""
+Provide ONLY valid JSON output using this exact format (no markdown, no extra text):
+{
+  "trade": "YES/NO",
+  "direction": "LONG/SHORT",
+  "entry": "price target",
+  "stop_loss": "price target",
+  "tp1": "price target 1",
+  "tp2": "price target 2",
+  "confidence": "percentage 0-100",
+  "track": "YES/NO"
+}
+
+Rules:
+* Only select coins with strong momentum or reversal signals
+* Avoid weak or sideways markets
+* Prefer high volume + volatility setups"""
 
         return await self._query(prompt, max_tokens=500, prefer_deep=False)
 

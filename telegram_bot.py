@@ -4,7 +4,7 @@ Telegram bot — sends alerts, handles commands, interactive menu.
 
 import logging
 import json
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes
@@ -31,7 +31,17 @@ def format_number(n):
         return f"${n/1e6:.1f}M"
     if n >= 1:
         return f"${n:,.2f}"
-    return f"${n:.6f}"
+    if n >= 0.01:
+        return f"${n:.4f}"
+    if n >= 0.0001:
+        return f"${n:.6f}"
+    if n > 0:
+        # Ultra-small prices: find first non-zero digit and show 2 significant digits
+        s = f"{n:.15f}".rstrip('0')
+        after_dot = s.split('.')[1] if '.' in s else ''
+        leading_zeros = len(after_dot) - len(after_dot.lstrip('0'))
+        return f"${n:.{leading_zeros + 2}f}"
+    return "$0"
 
 
 # ─── Coin Icons ──────────────────────────────────────────────
@@ -70,17 +80,27 @@ def get_coin_icon(coin_id, symbol=""):
 
 class TelegramBot:
 
-    def __init__(self, analyzer=None, db=None, coingecko=None, ai_analyzer=None):
+    def __init__(self, analyzer=None, db=None, coingecko=None, ai_analyzer=None, binance=None):
         self.app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
         self.chat_id = TELEGRAM_CHAT_ID
         self.analyzer = analyzer
         self.db = db
         self.coingecko = coingecko
         self.ai_analyzer = ai_analyzer
+        self.binance = binance
         self.chart_generator = None
         self.backtester = None
         self.risk_manager = None
         self.smart_alerts_engine = None
+        # Alert toggle settings (all ON by default)
+        self.alert_settings = {
+            "price_alerts": True,
+            "volume_alerts": True,
+            "momentum_alerts": True,
+            "buy_scan": True,
+            "whale_alerts": True,
+            "trade_monitor": True,  # Always tracks YOUR bought coins
+        }
         self._init_new_modules()
         self._setup_handlers()
 
@@ -117,6 +137,7 @@ class TelegramBot:
         self.app.add_handler(CommandHandler("analyze", self.cmd_analyze_coin))
         self.app.add_handler(CommandHandler("scan", self.cmd_scan))
         self.app.add_handler(CommandHandler("buy", self.cmd_buy))
+        self.app.add_handler(CommandHandler("short", self.cmd_buy))
         self.app.add_handler(CommandHandler("sell", self.cmd_sell))
         self.app.add_handler(CommandHandler("trades", self.cmd_trades))
         self.app.add_handler(CommandHandler("chart", self.cmd_chart))
@@ -125,32 +146,44 @@ class TelegramBot:
         self.app.add_handler(CommandHandler("myalerts", self.cmd_myalerts))
         self.app.add_handler(CommandHandler("delalert", self.cmd_delalert))
         self.app.add_handler(CommandHandler("risk", self.cmd_risk))
-        # Inline button callback (for quick buy from opportunities)
+        self.app.add_handler(CommandHandler("pnl", self.cmd_pnl))
+        self.app.add_handler(CommandHandler("closeall", self.cmd_closeall))
+        self.app.add_handler(CommandHandler("history", self.cmd_history))
+        self.app.add_handler(CommandHandler("settings", self.cmd_settings))
+        # Inline button callbacks
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
+        self.app.add_handler(CallbackQueryHandler(self.handle_settings_toggle, pattern=r"^toggle:"))
         # Text message handler — must be last (catches all non-command text)
         self.app.add_handler(MessageHandler(
             filters.TEXT & ~filters.COMMAND, self.handle_text_message
         ))
 
+    def _auth_check(self, update: Update) -> bool:
+        """Return True if the sender is authorized."""
+        return update.effective_chat.id == self.chat_id
+
     # ─── Send Message Helper ────────────────────────────────
 
-    async def send_message(self, text, parse_mode="HTML"):
+    async def send_message(self, text, parse_mode="HTML", reply_markup=None):
         """Send a message to the configured chat."""
         try:
             # Split long messages (Telegram limit: 4096 chars)
             if len(text) > 4000:
                 parts = [text[i:i+4000] for i in range(0, len(text), 4000)]
-                for part in parts:
+                for i, part in enumerate(parts):
+                    markup = reply_markup if i == len(parts) - 1 else None
                     await self.app.bot.send_message(
                         chat_id=self.chat_id,
                         text=part,
-                        parse_mode=parse_mode
+                        parse_mode=parse_mode,
+                        reply_markup=markup
                     )
             else:
                 await self.app.bot.send_message(
                     chat_id=self.chat_id,
                     text=text,
-                    parse_mode=parse_mode
+                    parse_mode=parse_mode,
+                    reply_markup=reply_markup
                 )
         except Exception as e:
             logger.error(f"Failed to send Telegram message: {e}")
@@ -159,16 +192,38 @@ class TelegramBot:
 
     async def send_price_alert(self, alert):
         emoji = "🟢" if alert["direction"] == "UP" else "🔴"
-        arrow = "📈" if alert["direction"] == "UP" else "📉"
+        sym = alert['symbol'].upper()
+        
+        # Format strings directly according to new specs
+        change_pct_str = f"{alert.get('pct_change', 0):+.1f}%"
+        current_fmt = format_number(alert['new_price'])
+        old_fmt = format_number(alert['old_price'])
+        chg_24h = f"{alert.get('price_change_24h', 0):+.1f}%"
+        vol_fmt = format_number(alert.get('volume', 0))
 
-        msg = (
-            f"{emoji} <b>{alert['symbol']} {alert['direction']} {abs(alert['pct_change']):.1f}%</b>\n\n"
-            f"💰 Price: {format_number(alert['new_price'])}\n"
-            f"📊 Was: {format_number(alert['old_price'])}\n"
-            f"{arrow} 24h Change: {alert.get('price_change_24h', 0):+.1f}%\n"
-            f"📦 Volume: {format_number(alert.get('volume', 0))}\n"
-            f"🏦 MCap: {format_number(alert.get('market_cap', 0))}"
-        )
+        # If MCap is 0, try to get it from CoinGecko
+        mcap = alert.get('market_cap', 0) or 0
+        if mcap <= 0 and self.coingecko:
+            try:
+                cg_data = await self.coingecko.get_prices([sym.lower()])
+                if cg_data:
+                    mcap = cg_data[0].get("market_cap", 0) or 0
+            except Exception:
+                pass
+
+        # Always show MCap
+        mcap_fmt = format_number(mcap) if mcap > 0 else "N/A"
+        msg = f"{emoji} {sym} {change_pct_str} | {current_fmt} → {old_fmt} | 📈 24h: {chg_24h} | Vol: {vol_fmt} | MCap: {mcap_fmt}"
+        await self.send_message(msg)
+
+    async def send_momentum_alert(self, m):
+        """Send compact momentum alert for consistent movers."""
+        emoji = "🟢🚀" if "PUMP" in m["direction"] else "🔴📉"
+        sym = m["symbol"]
+        price_fmt = format_number(m["price"])
+        vol_fmt = format_number(m["volume"])
+        chg_24h = f"{m.get('change_24h', 0):+.1f}%"
+        msg = f"{emoji} <b>{sym}</b> {m['direction']} | {price_fmt} | Streak: {m['streak']} cycles | 24h: {chg_24h} | Vol: {vol_fmt}"
         await self.send_message(msg)
 
     async def send_crash_alert(self, crash_signals, market_data, fear_greed, ai_analysis=None):
@@ -208,8 +263,18 @@ class TelegramBot:
         for reason in opp.get("reasons", []):
             msg += f"  {reason}\n"
 
-        if ai_analysis:
-            msg += f"\n🤖 <b>AI Verdict:</b>\n{ai_analysis}"
+        if "ai_data" in opp:
+            a = opp["ai_data"]
+            dir_emoji = "📈" if str(a.get("direction", "LONG")).upper() == "LONG" else "📉"
+            msg += (
+                f"\n🤖 <b>AI Verdict: {a.get('trade', 'NO')}</b> ({a.get('confidence', '0')} Conf)\n"
+                f"{dir_emoji} Direction: {a.get('direction', 'LONG')}\n"
+                f"📥 Entry: {a.get('entry', 'N/A')}\n"
+                f"🛑 SL: {a.get('stop_loss', 'N/A')} | 🎯 TP: {a.get('tp1', 'N/A')}\n"
+                f"👀 Track: {a.get('track', 'NO')}\n"
+            )
+        elif ai_analysis:
+            msg += f"\n🤖 <b>AI Verdict:</b>\n{ai_analysis}\n"
 
         msg += "\n\n💵 <b>Quick Buy — tap amount to track:</b>"
         msg += "\n⚠️ <i>Not financial advice. DYOR.</i>"
@@ -239,15 +304,18 @@ class TelegramBot:
             await self.send_message(msg)
 
     async def send_volume_spike_alert(self, spike):
-        icon = get_coin_icon(spike.get('id', ''), spike['symbol'])
-        msg = (
-            f"{icon} <b>VOLUME SPIKE: {spike['name']} ({spike['symbol']})</b>\n\n"
-            f"💰 Price: {format_number(spike['price'])}\n"
-            f"📦 Volume: {format_number(spike['volume'])}\n"
-            f"📊 Vol/MCap Ratio: {spike['vol_ratio']:.2%}\n"
-            f"📈 24h Change: {spike.get('price_change_24h', 0):+.1f}%\n\n"
-            f"⚠️ <i>Unusual trading activity detected!</i>"
-        )
+        # Determine emoji: 🐸 for meme, 🪙 for normal
+        sym = spike.get('symbol', '').upper()
+        meme_coins = ["PEPE", "DOGE", "SHIB", "BONK", "FLOKI", "WIF", "BOME", "MEME"]
+        coin_emoji = "🐸" if sym in meme_coins else "🪙"
+        
+        # 🟢 [emoji] SYMBOL (PRICE) | Vol: VALUE | V/M: % | 📈 CHANGE%
+        price_fmt = format_number(spike.get('price', 0))
+        vol_fmt = format_number(spike.get('volume', 0))
+        vm_pct = spike.get('vol_ratio', 0) * 100
+        change_24h = f"{spike.get('price_change_24h', 0):+.1f}%"
+
+        msg = f"🟢 {coin_emoji} {sym} ({price_fmt}) | Vol: {vol_fmt} | V/M: {vm_pct:.2f}% | 📈 {change_24h}"
         await self.send_message(msg)
 
     async def send_price_target_hit(self, alert_data):
@@ -261,6 +329,15 @@ class TelegramBot:
         )
         await self.send_message(msg)
 
+    def get_main_keyboard(self):
+        """Return the persistent main menu keyboard."""
+        keyboard = [
+            [KeyboardButton("📊 Status"), KeyboardButton("📈 Trades")],
+            [KeyboardButton("🔍 Scan Market"), KeyboardButton("🤖 AI Overview")],
+            [KeyboardButton("⚙️ Settings"), KeyboardButton("ℹ️ Help")]
+        ]
+        return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+
     async def send_startup_message(self):
         msg = (
             "🟢 <b>Crypto Analyzer Started!</b>\n\n"
@@ -271,11 +348,12 @@ class TelegramBot:
             f"🤖 AI Analysis: {'✅ Enabled' if self.ai_analyzer and self.ai_analyzer.is_configured() else '❌ Disabled (set GROQ_API_KEY in config.py)'}\n\n"
             "📝 Commands: /help for full list"
         )
-        await self.send_message(msg)
+        await self.send_message(msg, reply_markup=self.get_main_keyboard())
 
     # ─── Bot Commands ────────────────────────────────────────
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         await update.message.reply_html(
             "🟢 <b>Crypto Analyzer Bot</b>\n\n"
             "I monitor crypto markets 24/7 and alert you on:\n"
@@ -283,10 +361,12 @@ class TelegramBot:
             "• Market crashes\n"
             "• Buy opportunities\n"
             "• Whale activity\n\n"
-            "Type /help for all commands"
+            "Type /help for all commands",
+            reply_markup=self.get_main_keyboard()
         )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         msg = (
             "📝 <b>Available Commands:</b>\n\n"
             "🔍 <b>Analysis:</b>\n"
@@ -305,12 +385,77 @@ class TelegramBot:
             "/setalert &lt;coin&gt; &lt;type&gt; &lt;value&gt;\n"
             "/myalerts — View alerts | /delalert &lt;id&gt;\n\n"
             "📊 /backtest &lt;coin&gt; &lt;strategy&gt; [days]\n"
-            "📂 /portfolio /add /remove /alert\n\n"
+            "/portfolio /add /remove /alert\n\n"
+            "💰 <b>P&L:</b>\n"
+            "/pnl — Total realized P&L\n"
+            "/closeall — Close all trades\n"
+            "/history — Trade history\n\n"
+            "⚙️ /settings — Toggle alert types on/off\n"
             "/help — This message"
         )
-        await update.message.reply_html(msg)
+        await update.message.reply_html(msg, reply_markup=self.get_main_keyboard())
+
+    async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show alert settings with toggle buttons."""
+        if not self._auth_check(update): return
+        await update.message.reply_html(
+            self._build_settings_message(),
+            reply_markup=self._build_settings_keyboard()
+        )
+
+    def _build_settings_message(self):
+        labels = {
+            "price_alerts": "📊 Price Alerts",
+            "volume_alerts": "🐋 Volume Spikes",
+            "momentum_alerts": "🚀 Momentum Alerts",
+            "buy_scan": "💡 Buy Opportunities",
+            "whale_alerts": "🐳 Whale Tracker",
+            "trade_monitor": "📈 Trade Monitor (your buys)",
+        }
+        msg = "⚙️ <b>Alert Settings</b>\n\nTap to toggle on/off:\n\n"
+        for key, label in labels.items():
+            status = "✅ ON" if self.alert_settings.get(key, True) else "❌ OFF"
+            msg += f"{label}: <b>{status}</b>\n"
+        msg += "\n<i>Trade Monitor always tracks your bought coins.</i>"
+        return msg
+
+    def _build_settings_keyboard(self):
+        labels = {
+            "price_alerts": "📊 Price",
+            "volume_alerts": "🐋 Volume",
+            "momentum_alerts": "🚀 Momentum",
+            "buy_scan": "💡 Buy Scan",
+            "whale_alerts": "🐳 Whales",
+        }
+        buttons = []
+        row = []
+        for key, label in labels.items():
+            status = "✅" if self.alert_settings.get(key, True) else "❌"
+            row.append(InlineKeyboardButton(f"{status} {label}", callback_data=f"toggle:{key}"))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        return InlineKeyboardMarkup(buttons)
+
+    async def handle_settings_toggle(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle inline button press to toggle an alert setting."""
+        query = update.callback_query
+        await query.answer()
+        key = query.data.replace("toggle:", "")
+        if key in self.alert_settings:
+            self.alert_settings[key] = not self.alert_settings[key]
+            status = "ON ✅" if self.alert_settings[key] else "OFF ❌"
+            # Update the message with new settings
+            await query.edit_message_text(
+                self._build_settings_message(),
+                parse_mode="HTML",
+                reply_markup=self._build_settings_keyboard()
+            )
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         await update.message.reply_text("⏳ Fetching prices...")
 
         data = await self.coingecko.get_prices(
@@ -335,6 +480,7 @@ class TelegramBot:
         await update.message.reply_html(msg)
 
     async def cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         await update.message.reply_text("⏳ Generating market summary...")
 
         data = await self.coingecko.get_prices()
@@ -388,6 +534,7 @@ class TelegramBot:
                 await update.message.reply_html(f"🤖 <b>AI Analysis:</b>\n\n{ai}")
 
     async def cmd_top(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         data = await self.coingecko.get_prices()
         if not data:
             await update.message.reply_text("❌ Failed to fetch data")
@@ -410,6 +557,7 @@ class TelegramBot:
         await update.message.reply_html(msg)
 
     async def cmd_trending(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         trending = await self.coingecko.get_trending()
         if not trending:
             await update.message.reply_text("❌ Failed to fetch trending")
@@ -427,6 +575,7 @@ class TelegramBot:
         await update.message.reply_html(msg)
 
     async def cmd_fear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._auth_check(update): return
         fg = await self.coingecko.get_fear_greed_index()
         if not fg:
             await update.message.reply_text("❌ Failed to fetch Fear & Greed")
@@ -679,10 +828,19 @@ class TelegramBot:
 
         trade_type = "spot"
         leverage = None
+        direction = "long"
         
+        # If command was /short, default to short
+        if update.message.text.split()[0].lower() == "/short":
+            direction = "short"
+            trade_type = "futures"  # shorts are usually futures
+            
         for arg in args[3:]:
             arg_lower = arg.lower()
             if arg_lower in ("futures", "future", "f"):
+                trade_type = "futures"
+            elif arg_lower in ("short", "down"):
+                direction = "short"
                 trade_type = "futures"
             elif arg_lower.startswith("l") and arg_lower[1:].isdigit():
                 leverage = int(arg_lower[1:])
@@ -709,18 +867,30 @@ class TelegramBot:
         current_price = data[0].get("current_price", 0) if data else 0
 
         # Open trade
-        await self.db.open_trade(coin_id, search.get("symbol", coin_query), entry_price, price_range, trade_type, leverage=leverage)
+        await self.db.open_trade(
+            coin_id, search.get("symbol", coin_query), entry_price, price_range,
+            trade_type, leverage=leverage, direction=direction
+        )
 
-        label = f"⚡ FUTURES ({leverage}x)" if trade_type == "futures" else "📈 SPOT"
-        pnl_now = current_price - entry_price if current_price else 0
+        dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
+        label = f"⚡ FUTURES ({leverage}x) {dir_label}" if trade_type == "futures" else "📈 SPOT"
+        
+        if current_price:
+            pnl_now = (entry_price - current_price) if direction == "short" else (current_price - entry_price)
+        else:
+            pnl_now = 0
+            
         pnl_emoji = "🟢" if pnl_now >= 0 else "🔴"
+        
+        target_price = entry_price - price_range if direction == "short" else entry_price + price_range
+        loss_price = entry_price + price_range if direction == "short" else entry_price - price_range
 
         msg = (
             f"✅ <b>{label} Trade Opened — {name} ({symbol})</b>\n\n"
             f"💰 Entry: <b>${entry_price:,.2f}</b>\n"
             f"🎯 Range: <b>${price_range:,.2f}</b>\n"
-            f"🟢 Profit Target: ${entry_price + price_range:,.2f}\n"
-            f"🔴 Max Loss: ${entry_price - price_range:,.2f}\n"
+            f"🟢 Profit Target: ${target_price:,.2f}\n"
+            f"🔴 Max Loss: ${loss_price:,.2f}\n"
         )
         if current_price:
             msg += f"\n{pnl_emoji} Current: ${current_price:,.2f} (P&L: ${pnl_now:+,.2f})\n"
@@ -769,11 +939,15 @@ class TelegramBot:
         data = await self.coingecko.get_prices([coin_id])
         current_price = data[0].get("current_price", 0) if data else 0
         entry = trade["entry_price"]
-        pnl = current_price - entry if current_price else 0
+        direction = trade.get("direction", "long")
+        
+        pnl = (entry - current_price) if direction == "short" else (current_price - entry) if current_price else 0
         pnl_pct = (pnl / entry * 100) if entry else 0
+        
         trade_type = trade.get("trade_type", "spot")
         leverage = trade.get("leverage", 1)
-        label = f"⚡ FUTURES ({leverage}x)" if trade_type == "futures" else "📈 SPOT"
+        dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
+        label = f"⚡ FUTURES ({leverage}x) {dir_label}" if trade_type == "futures" else "📈 SPOT"
 
         if trade_type == "futures":
             pnl_pct *= leverage
@@ -787,7 +961,7 @@ class TelegramBot:
             pnl_str = f"${abs(pnl_dollars):,.4f} per coin"
 
         # Close trade
-        await self.db.close_trade(coin_id)
+        await self.db.close_trade(coin_id, exit_price=current_price)
 
         if pnl >= 0:
             emoji = "🟢"
@@ -830,11 +1004,12 @@ class TelegramBot:
             symbol = trade["symbol"].upper()
             entry = trade["entry_price"]
             rng = trade["price_range"]
+            direction = trade.get("direction", "long")
             trade_type = trade.get("trade_type", "spot")
             current = price_map.get(coin_id, 0)
 
             if current:
-                pnl = current - entry
+                pnl = (entry - current) if direction == "short" else (current - entry)
                 pnl_pct = (pnl / entry * 100) if entry else 0
                 trade_type = trade.get("trade_type", "spot")
                 leverage = trade.get("leverage", 1)
@@ -855,12 +1030,14 @@ class TelegramBot:
                 emoji = "❓"
                 pnl_text = "(price unavailable)"
 
-            label = f"⚡F({leverage}x)" if trade_type == "futures" else "📈S"
+            dir_label = "S" if direction == "short" else "L"
+            label = f"⚡F({leverage}x){dir_label}" if trade_type == "futures" else "📈S"
+            target_price = entry - rng if direction == "short" else entry + rng
             msg += (
                 f"{emoji} {label} <b>{symbol}</b>\n"
                 f"   Entry: ${entry:,.4f} | Now: ${current:,.4f}\n"
                 f"   P&L: <b>{pnl_text}</b>\n"
-                f"   Range: ${rng:,.4f} | Target: ${entry+rng:,.4f}\n\n"
+                f"   Range: ${rng:,.4f} | Target: ${target_price:,.4f}\n\n"
             )
 
         total_emoji = "🟢" if total_pnl >= 0 else "🔴"
@@ -992,9 +1169,15 @@ class TelegramBot:
 
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """/scan — Force an immediate market scan for buy opportunities."""
-        await update.message.reply_text("🔎 Scanning top 50 coins for Buy Opportunities...\n(This ignores the strict -3% drop condition)")
+        if not self._auth_check(update): return
         
-        market_data = await self.coingecko.get_top_coins(50)
+        # Use Binance for speed (all coins in 1 request), fallback to CoinGecko
+        if self.binance:
+            await update.message.reply_text("🔎 Scanning ALL")
+            market_data = await self.binance.get_top_coins(500)
+        else:
+            await update.message.reply_text("🔎 Scanning top 250 coins for Buy Opportunities...")
+            market_data = await self.coingecko.get_top_coins(250)
         from analyzer import Analyzer
         analyzer = Analyzer(self.db)
         
@@ -1003,7 +1186,7 @@ class TelegramBot:
         )
         
         if not opps:
-            await update.message.reply_text("❌ No actionable buy opportunities found right now, even with relaxed filters.")
+            await update.message.reply_text("❌ No actionable buy opportunities found right now.")
             return
             
         await update.message.reply_text(f"✅ Found {min(len(opps), 3)} potential setups:")
@@ -1033,10 +1216,31 @@ class TelegramBot:
         await self._analyze_coin(query, reply)
 
     async def handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle any text message as a coin name to analyze."""
+        """Handle any text message as a coin name to analyze, or main menu buttons."""
         text = update.message.text.strip()
         if not text or len(text) > 50:
             return
+            
+        # Handle persistent keyboard buttons
+        if text == "📊 Status":
+            await self.cmd_status(update, context)
+            return
+        elif text == "📈 Trades":
+            await self.cmd_trades(update, context)
+            return
+        elif text == "🔍 Scan Market":
+            await self.cmd_scan(update, context)
+            return
+        elif text == "🤖 AI Overview":
+            await self.cmd_summary(update, context)
+            return
+        elif text == "ℹ️ Help":
+            await self.cmd_help(update, context)
+            return
+        elif text == "⚙️ Settings":
+            await self.cmd_settings(update, context)
+            return
+            
         async def reply(text):
             await update.message.reply_html(text)
         await self._analyze_coin(text, reply)
@@ -1239,6 +1443,7 @@ class TelegramBot:
 
     async def cmd_risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """/risk <coin> — Risk analysis + position sizing."""
+        if not self._auth_check(update): return
         if not self.risk_manager:
             await update.message.reply_text("❌ Risk module not available.")
             return
@@ -1285,3 +1490,127 @@ class TelegramBot:
         msg = self.risk_manager.format_risk_analysis(coin, risk_result, position_info)
         await update.message.reply_html(msg)
 
+    # ─── /pnl Command ────────────────────────────────────────
+
+    async def cmd_pnl(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/pnl — Show total realized P&L from all closed trades."""
+        if not self._auth_check(update): return
+        if not self.db:
+            await update.message.reply_text("❌ Database not available.")
+            return
+
+        closed = await self.db.get_closed_trades()
+        if not closed:
+            await update.message.reply_text("📭 No closed trades yet.")
+            return
+
+        total_pnl = 0
+        wins = 0
+        losses = 0
+        details = []
+        for t in closed:
+            entry = t.get("entry_price", 0)
+            exit_p = t.get("exit_price", 0)
+            direction = t.get("direction", "long")
+            leverage = t.get("leverage", 1)
+            invest = t.get("amount_invested")
+
+            if direction == "short":
+                pnl_pct = (entry - exit_p) / entry * 100 * leverage if entry else 0
+            else:
+                pnl_pct = (exit_p - entry) / entry * 100 * leverage if entry else 0
+
+            pnl_dollar = invest * (pnl_pct / 100) if invest else 0
+            total_pnl += pnl_dollar
+            if pnl_pct > 0:
+                wins += 1
+            else:
+                losses += 1
+
+            sym = t.get("symbol", "???").upper()
+            dir_icon = "⬇️" if direction == "short" else "⬆️"
+            pnl_icon = "🟢" if pnl_pct > 0 else "🔴"
+            details.append(f"{pnl_icon} {dir_icon} {sym}: {pnl_pct:+.1f}% (${pnl_dollar:+,.2f})")
+
+        total_trades = wins + losses
+        win_rate = (wins / total_trades * 100) if total_trades else 0
+        pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
+
+        msg = (
+            f"💰 <b>Realized P&L Summary</b>\n\n"
+            f"{pnl_emoji} Total P&L: <b>${total_pnl:+,.2f}</b>\n"
+            f"📊 Win Rate: <b>{win_rate:.0f}%</b> ({wins}W / {losses}L)\n"
+            f"📈 Total Trades: {total_trades}\n\n"
+            f"<b>Recent Trades:</b>\n"
+        )
+        for d in details[-10:]:
+            msg += f"  {d}\n"
+
+        await update.message.reply_html(msg)
+
+    # ─── /closeall Command ───────────────────────────────────
+
+    async def cmd_closeall(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/closeall — Close ALL active trades immediately."""
+        if not self._auth_check(update): return
+        if not self.db:
+            await update.message.reply_text("❌ Database not available.")
+            return
+
+        active = await self.db.get_active_trades()
+        if not active:
+            await update.message.reply_text("📭 No active trades to close.")
+            return
+
+        closed_count = 0
+        for trade in active:
+            coin_id = trade.get("coin_id", "")
+            await self.db.close_trade(coin_id)
+            closed_count += 1
+
+        await update.message.reply_html(
+            f"🛑 <b>Closed {closed_count} trade(s)</b>\n\n"
+            f"All positions have been closed.\n"
+            f"Use /pnl to review your realized P&L."
+        )
+
+    # ─── /history Command ────────────────────────────────────
+
+    async def cmd_history(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/history — Show trade history."""
+        if not self._auth_check(update): return
+        if not self.db:
+            await update.message.reply_text("❌ Database not available.")
+            return
+
+        closed = await self.db.get_closed_trades()
+        if not closed:
+            await update.message.reply_text("📭 No trade history yet.")
+            return
+
+        msg = "📜 <b>Trade History</b>\n\n"
+        for t in closed[-15:]:  # Last 15 trades
+            sym = t.get("symbol", "???").upper()
+            entry = t.get("entry_price", 0)
+            exit_p = t.get("exit_price", 0)
+            direction = t.get("direction", "long")
+            leverage = t.get("leverage", 1)
+            invest = t.get("amount_invested")
+
+            if direction == "short":
+                pnl_pct = (entry - exit_p) / entry * 100 * leverage if entry else 0
+            else:
+                pnl_pct = (exit_p - entry) / entry * 100 * leverage if entry else 0
+
+            pnl_dollar = invest * (pnl_pct / 100) if invest else 0
+            dir_icon = "⬇️" if direction == "short" else "⬆️"
+            pnl_icon = "🟢" if pnl_pct > 0 else "🔴"
+
+            msg += (
+                f"{pnl_icon} {dir_icon} <b>{sym}</b> | "
+                f"${entry:,.4f} → ${exit_p:,.4f} | "
+                f"{pnl_pct:+.1f}% (${pnl_dollar:+,.2f})\n"
+            )
+
+        msg += "\n💡 Use /pnl for total P&L summary"
+        await update.message.reply_html(msg)

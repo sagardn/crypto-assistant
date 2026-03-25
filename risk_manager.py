@@ -204,9 +204,15 @@ class RiskManager:
             tp = trade.get("take_profit", 0)
             symbol = trade["symbol"].upper()
             entry = trade["entry_price"]
-
-            if sl > 0 and current <= sl:
-                pnl_pct = (current - entry) / entry * 100
+            direction = trade.get("direction", "long")
+            
+            # SL condition: for long, price drops below SL. For short, price rises above SL.
+            sl_hit = (direction == "long" and sl > 0 and current <= sl) or \
+                     (direction == "short" and sl > 0 and current >= sl)
+                     
+            if sl_hit:
+                pnl_dollars = (entry - current) if direction == "short" else (current - entry)
+                pnl_pct = (pnl_dollars / entry * 100)
                 if trade.get("trade_type", "spot") == "futures":
                     pnl_pct *= trade.get("leverage", 1)
 
@@ -230,10 +236,13 @@ class RiskManager:
                         f"Trade auto-closed. Use /trades to review."
                     ),
                 })
-                await self.db.close_trade(coin_id)
+                await self.db.close_trade(coin_id, exit_price=current)
 
-            elif tp > 0 and current >= tp:
-                pnl_pct = (current - entry) / entry * 100
+            # TP condition: for long, price rises above TP. For short, price drops below TP.
+            elif (direction == "long" and tp > 0 and current >= tp) or \
+                 (direction == "short" and tp > 0 and current <= tp):
+                pnl_dollars = (entry - current) if direction == "short" else (current - entry)
+                pnl_pct = (pnl_dollars / entry * 100)
                 if trade.get("trade_type", "spot") == "futures":
                     pnl_pct *= trade.get("leverage", 1)
 
@@ -257,7 +266,7 @@ class RiskManager:
                         f"Trade auto-closed. Profits secured! 💰"
                     ),
                 })
-                await self.db.close_trade(coin_id)
+                await self.db.close_trade(coin_id, exit_price=current)
 
         return triggered
 

@@ -22,6 +22,7 @@ from telegram_bot import TelegramBot
 from whale_tracker import WhaleTracker
 from smart_alerts import SmartAlerts
 from risk_manager import RiskManager
+from binance import BinanceClient
 
 # ─── Logging Setup ───────────────────────────────────────────
 # Force logging to stdout with immediate flush
@@ -44,13 +45,15 @@ class CryptoMonitor:
     def __init__(self):
         self.db = Database()
         self.coingecko = CoinGeckoClient()
+        self.binance = BinanceClient()
         self.analyzer = Analyzer(self.db)
         self.ai_analyzer = AIAnalyzer()
         self.telegram = TelegramBot(
             analyzer=self.analyzer,
             db=self.db,
             coingecko=self.coingecko,
-            ai_analyzer=self.ai_analyzer
+            ai_analyzer=self.ai_analyzer,
+            binance=self.binance
         )
         self.whale_tracker = WhaleTracker(self.telegram)
         self.smart_alerts = SmartAlerts(
@@ -61,11 +64,13 @@ class CryptoMonitor:
         self.telegram.smart_alerts_engine = self.smart_alerts
         self.running = False
         self.last_volume_alert = {}       # coin_id -> timestamp
+        self.last_buy_alert = {}          # coin_id -> timestamp
         self.last_crash_alert = 0         # timestamp
         self.last_buy_scan = 0            # timestamp
         self.last_trending_check = 0      # timestamp
         self.last_daily_summary = ""      # date string
         self.last_cleanup = 0             # timestamp
+        self.last_fear_greed_alert = 0    # timestamp
 
     async def start(self):
         """Initialize and start all components."""
@@ -124,6 +129,7 @@ class CryptoMonitor:
         await self.telegram.app.stop()
         await self.telegram.app.shutdown()
         await self.coingecko.close()
+        await self.binance.close()
         await self.ai_analyzer.close()
         await self.whale_tracker.stop()
         await self.db.close()
@@ -142,23 +148,28 @@ class CryptoMonitor:
             try:
                 log(f"─── Cycle {cycle} ───")
 
-                # 1. Fetch market data
-                market_data = await self.coingecko.get_prices()
-                if not market_data:
-                    log("⚠️ Failed to fetch market data, skipping cycle")
-                    await asyncio.sleep(PRICE_CHECK_INTERVAL)
-                    continue
+                # 1. Fetch market data — Binance for speed, CoinGecko as fallback
+                market_data = await self.binance.get_all_tickers()
+                if market_data:
+                    log(f"✅ Fetched {len(market_data)} coins (Binance)")
+                else:
+                    # Fallback to CoinGecko if Binance fails
+                    market_data = await self.coingecko.get_prices()
+                    if not market_data:
+                        log("⚠️ Failed to fetch market data, skipping cycle")
+                        await asyncio.sleep(PRICE_CHECK_INTERVAL)
+                        continue
+                    log(f"✅ Fetched {len(market_data)} coins (CoinGecko fallback)")
 
-                log(f"✅ Fetched {len(market_data)} coins")
-
-                # 2. Save price snapshots
+                # 2. Save price snapshots (use symbol as ID for Binance data)
                 for coin in market_data:
                     if coin.get("current_price"):
+                        coin_id = coin.get("id", coin.get("symbol", ""))
                         await self.db.save_price_snapshot(
-                            coin["id"], coin["current_price"]
+                            coin_id, coin["current_price"]
                         )
                         await self.db.save_price(
-                            coin["id"],
+                            coin_id,
                             coin["current_price"],
                             coin.get("market_cap"),
                             coin.get("total_volume"),
@@ -166,10 +177,11 @@ class CryptoMonitor:
                         )
 
                 # 3. Check price changes (1% threshold)
-                alerts = self.analyzer.detect_price_changes(market_data)
-                for alert in alerts:
-                    log(f"🔔 ALERT: {alert['symbol']} {alert['direction']} {alert['pct_change']}%")
-                    await self.telegram.send_price_alert(alert)
+                if self.telegram.alert_settings.get("price_alerts", True):
+                    alerts = self.analyzer.detect_price_changes(market_data)
+                    for alert in alerts:
+                        log(f"🔔 ALERT: {alert['symbol']} {alert['direction']} {alert['pct_change']}%")
+                        await self.telegram.send_price_alert(alert)
 
                 # 4. Fetch global data & check crash
                 global_data = await self.coingecko.get_global_data()
@@ -198,35 +210,60 @@ class CryptoMonitor:
                         )
 
                 # 6. Volume spike detection (cooldown: 1h per coin)
-                spikes = self.analyzer.detect_volume_spikes(market_data)
-                for spike in spikes:
-                    last = self.last_volume_alert.get(spike["coin_id"], 0)
-                    if now - last > 3600:
-                        logger.info(f"🐋 Volume spike: {spike['symbol']}")
-                        await self.telegram.send_volume_spike_alert(spike)
-                        self.last_volume_alert[spike["coin_id"]] = now
+                if self.telegram.alert_settings.get("volume_alerts", True):
+                    spikes = self.analyzer.detect_volume_spikes(market_data)
+                    for spike in spikes:
+                        last = self.last_volume_alert.get(spike["coin_id"], 0)
+                        if now - last > 3600:
+                            logger.info(f"🐋 Volume spike: {spike['symbol']}")
+                            await self.telegram.send_volume_spike_alert(spike)
+                            self.last_volume_alert[spike["coin_id"]] = now
+
+                # 6b. Momentum detection (consistent up/down streaks)
+                if self.telegram.alert_settings.get("momentum_alerts", True):
+                    momentum = self.analyzer.detect_momentum(market_data)
+                    for m in momentum:
+                        logger.info(f"🔥 Momentum: {m['symbol']} {m['direction']}")
+                        await self.telegram.send_momentum_alert(m)
 
                 # 7. Check custom price alerts
                 triggered = await self.analyzer.check_price_alerts(market_data)
                 for t in triggered:
                     await self.telegram.send_price_target_hit(t)
 
-                # 8. Buy opportunity scan (every 30 min)
-                if now - self.last_buy_scan > 1800:
+                # 8. Buy opportunity scan (every 1 min)
+                if now - self.last_buy_scan > 60:
                     self.last_buy_scan = now
                     opps = await self.analyzer.find_buy_opportunities(
                         market_data, self.coingecko
                     )
                     for opp in opps[:3]:  # Top 3 opportunities
+                        # Anti-spam: max 1 alert per coin per 1h
+                        if now - self.last_buy_alert.get(opp["coin_id"], 0) < 3600:
+                            continue
+                        self.last_buy_alert[opp["coin_id"]] = now
+                        
+                        import json
                         ai_analysis = None
                         is_buy = False
                         if self.ai_analyzer.is_configured():
                             ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
                             if ai_analysis:
-                                import re
-                                match = re.search(r"Verdict:.*?\bBUY\b", ai_analysis[:200], re.IGNORECASE)
-                                if match:
-                                    is_buy = True
+                                try:
+                                    clean = ai_analysis.strip()
+                                    if clean.startswith("```json"): clean = clean[7:]
+                                    elif clean.startswith("```"): clean = clean[3:]
+                                    if clean.endswith("```"): clean = clean[:-3]
+                                    ai_data = json.loads(clean.strip())
+                                    opp["ai_data"] = ai_data
+                                    if ai_data.get("trade", "").upper() == "YES":
+                                        is_buy = True
+                                        
+                                        # Override default direction config for Auto-trade!
+                                        if ai_data.get("direction", "").upper() == "SHORT":
+                                            opp["auto_trade_direction"] = "short"
+                                except Exception as e:
+                                    logger.error(f"Failed to parse AI JSON: {e} | Raw: {ai_analysis[:50]}")
                         
                         await self.telegram.send_buy_suggestion(opp, ai_analysis)
 
@@ -363,21 +400,36 @@ class CryptoMonitor:
             if not current_price:
                 continue
 
-            # --- Trailing Stop Logic ---
-            highest_price = trade.get("highest_price", 0)
-            if highest_price < entry:
-                highest_price = entry
+            direction = trade.get("direction", "long")
 
-            if current_price > highest_price:
-                highest_price = current_price
-                await self.db.update_highest_price(trade["id"], highest_price)
+            # --- Trailing Stop Logic ---
+            best_price = trade.get("highest_price", 0)  # Stores lowest for short, highest for long
+            if best_price == 0:
+                best_price = entry
+
+            if direction == "short":
+                if best_price > entry:  # Fix initialization
+                    best_price = entry
+                if current_price < best_price:
+                    best_price = current_price
+                    await self.db.update_highest_price(trade["id"], best_price)
                 
-            peak_pnl_pct = (highest_price - entry) / entry * 100 if entry else 0
-            trailing_drop_pct = (highest_price - current_price) / highest_price * 100 if highest_price else 0
+                peak_pnl_pct = (entry - best_price) / entry * 100 if entry else 0
+                trailing_drop_pct = (current_price - best_price) / best_price * 100 if best_price else 0
+            else:
+                if best_price < entry:
+                    best_price = entry
+                if current_price > best_price:
+                    best_price = current_price
+                    await self.db.update_highest_price(trade["id"], best_price)
+                    
+                peak_pnl_pct = (best_price - entry) / entry * 100 if entry else 0
+                trailing_drop_pct = (best_price - current_price) / best_price * 100 if best_price else 0
+
             is_trailing_stop = (peak_pnl_pct >= 2.0 and trailing_drop_pct >= 2.0)
             # ---------------------------
 
-            pnl_dollars = current_price - entry
+            pnl_dollars = (entry - current_price) if direction == "short" else (current_price - entry)
             pnl_pct = (pnl_dollars / entry * 100) if entry else 0
 
             leverage = trade.get("leverage", 1)
@@ -403,15 +455,16 @@ class CryptoMonitor:
 
             # Standard alert throttle (1% integer milestones)
             last_alert_price = trade.get("last_alert_price") or entry
-            last_pnl_pct = ((last_alert_price - entry) / entry * 100) if entry else 0
+            last_pnl_dollars = (entry - last_alert_price) if direction == "short" else (last_alert_price - entry)
+            last_pnl_pct = (last_pnl_dollars / entry * 100) if entry else 0
             if trade_type == "futures":
                 last_pnl_pct *= leverage
 
             loss = abs(pnl_dollars) if pnl_dollars < 0 else 0
             
-            last_pnl_dollars = last_alert_price - entry
-            was_max_loss = (last_pnl_dollars < 0 and abs(last_pnl_dollars) >= rng)
-            was_target_hit = (last_pnl_dollars > 0 and last_pnl_dollars >= rng)
+            last_pnl_check = (entry - last_alert_price) if direction == "short" else (last_alert_price - entry)
+            was_max_loss = (last_pnl_check < 0 and abs(last_pnl_check) >= rng)
+            was_target_hit = (last_pnl_check > 0 and last_pnl_check >= rng)
 
             is_max_loss = (pnl_dollars < 0 and loss >= rng) and not was_max_loss
             is_target_hit = (pnl_dollars > 0 and pnl_dollars >= rng) and not was_target_hit
@@ -448,7 +501,7 @@ class CryptoMonitor:
                     msg += f"📊 Range left: ${rng - loss:,.4f} / ${rng:,.4f}\n"
                     
                     if is_trailing_stop:
-                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice dropped -{trailing_drop_pct:.1f}% from peak (${highest_price:,.4f})."
+                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}."
                 await self.telegram.send_message(msg)
                 await self.db.update_trade_alert(trade["id"], current_price)
                 log(f"📉 Trade loss: {symbol} {pnl_pct:+.1f}%{f' (${invest_pnl:+.2f})' if invest_pnl is not None else ''}")
@@ -486,7 +539,7 @@ class CryptoMonitor:
                     msg += f"📊 To target: ${rng - pnl_dollars:,.4f} / ${rng:,.4f}\n"
 
                     if is_trailing_stop:
-                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice dropped -{trailing_drop_pct:.1f}% from peak (${highest_price:,.4f}). Consider taking profit!"
+                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}. Consider taking profit!"
                 await self.telegram.send_message(msg)
                 await self.db.update_trade_alert(trade["id"], current_price)
                 log(f"📈 Trade profit: {symbol} {pnl_pct:+.1f}%{f' (+${invest_pnl:.2f})' if invest_pnl is not None else ''}")
@@ -504,18 +557,35 @@ class CryptoMonitor:
             return
 
         amount = AUTO_TRADE_AMOUNT
-        sl_price, tp_price = self.risk_manager.calculate_sl_tp(price)
+        ai_data = opp.get("ai_data", {})
+        direction = opp.get("auto_trade_direction", "long").lower()
+        trade_type = "futures" if direction == "short" else "spot"
+        
+        # Try to parse AI exact targets if available
+        try:
+            sl_price = float(str(ai_data.get("stop_loss", "")).replace("$", "").replace(",", ""))
+        except: sl_price = 0
+            
+        try:
+            tp_price = float(str(ai_data.get("tp1", "")).replace("$", "").replace(",", ""))
+        except: tp_price = 0
+            
+        # Fallback to defaults
+        default_sl, default_tp = self.risk_manager.calculate_sl_tp(price)
+        sl_price = sl_price if sl_price > 0 else default_sl
+        tp_price = tp_price if tp_price > 0 else default_tp
         
         await self.db.open_trade(
             coin_id=coin_id,
             symbol=symbol,
             entry_price=price,
-            price_range=price * 0.1,  # arbitrary visual range 10%
-            trade_type="spot",
+            price_range=abs(price - sl_price) if sl_price else (price * 0.1),
+            trade_type=trade_type,
             leverage=1,
             investment_amount=amount,
             stop_loss=sl_price,
-            take_profit=tp_price
+            take_profit=tp_price,
+            direction=direction
         )
         
         await self.telegram.send_message(
@@ -536,9 +606,13 @@ class CryptoMonitor:
         if not trending:
             return
 
+        coins = trending.get("coins", []) if isinstance(trending, dict) else trending
+        if not coins:
+            return
+
         msg = "🔥 <b>Trending Coins Update</b>\n\n"
-        for i, coin in enumerate(trending[:7], 1):
-            item = coin.get("item", {})
+        for i, coin in enumerate(coins[:7], 1):
+            item = coin.get("item", coin)
             name = item.get("name", "Unknown")
             symbol = item.get("symbol", "???")
             msg += f"{i}. <b>{name}</b> ({symbol})\n"
@@ -556,7 +630,10 @@ async def main():
         monitor.running = False
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, handle_signal)
+        try:
+            loop.add_signal_handler(sig, handle_signal)
+        except NotImplementedError:
+            pass
 
     await monitor.start()
 

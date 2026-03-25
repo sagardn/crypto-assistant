@@ -6,7 +6,7 @@ import json
 logger = logging.getLogger("crypto.whale")
 
 # Track top coins for whale movements
-TRACKED_SYMBOLS = ["btcusdt", "ethusdt", "solusdt"]
+TRACKED_SYMBOLS = ["btcusdt", "ethusdt", "solusdt", "xrpusdt", "dogeusdt", "adausdt", "bnbusdt"]
 # Alert on any single market order larger than $500,000
 WHALE_ALERT_THRESHOLD = 500000 
 

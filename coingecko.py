@@ -91,9 +91,7 @@ class CoinGeckoClient:
     async def get_trending(self):
         """Fetch trending coins on CoinGecko."""
         data = await self._get("/search/trending")
-        if data and "coins" in data:
-            return data["coins"]
-        return None
+        return data
 
     async def get_fear_greed_index(self):
         """Fetch Fear & Greed Index from alternative.me API."""
@@ -144,6 +142,28 @@ class CoinGeckoClient:
         if data and isinstance(data, list) and len(data) > 0:
             return data  # Each item: [timestamp_ms, open, high, low, close]
         return None
+
+    async def get_top_coins(self, count=250):
+        """Fetch top coins by market cap. CoinGecko allows up to 250 per page."""
+        all_data = []
+        per_page = min(count, 250)
+        pages = (count + per_page - 1) // per_page
+
+        for page in range(1, pages + 1):
+            data = await self._get("/coins/markets", params={
+                "vs_currency": "usd",
+                "order": "market_cap_desc",
+                "per_page": str(per_page),
+                "page": str(page),
+                "sparkline": "false",
+                "price_change_percentage": "1h,24h,7d"
+            })
+            if data:
+                all_data.extend(data)
+            if page < pages:
+                await asyncio.sleep(self._rate_limit_delay)
+
+        return all_data
 
     async def search_coin(self, query):
         """Search for a coin by name or symbol. Returns coin ID or None."""

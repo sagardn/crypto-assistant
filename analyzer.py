@@ -20,6 +20,8 @@ class Analyzer:
         self.last_prices = {}       # coin_id -> last known price
         self.last_alert_time = {}   # coin_id -> timestamp of last alert (cooldown)
         self.alert_cooldown = 300   # 5 min cooldown between same-coin alerts
+        self.momentum_history = {}  # coin_id -> list of recent direction changes
+        self.last_momentum_alert = {}  # coin_id -> timestamp
 
     # ─── Price Change Detection ──────────────────────────────
 
@@ -29,12 +31,18 @@ class Analyzer:
         now = time.time()
 
         for coin in market_data:
-            coin_id = coin["id"]
+            coin_id = coin.get("id", coin.get("symbol", ""))
             symbol = coin.get("symbol", "???").upper()
             current_price = coin.get("current_price", 0)
             name = coin.get("name", coin_id)
 
             if not current_price:
+                continue
+
+            # Skip coins with no market cap (junk/dead coins)
+            market_cap = coin.get("market_cap", 0) or 0
+            volume = coin.get("total_volume", 0) or 0
+            if market_cap <= 0 and volume < 10000:
                 continue
 
             # Check against last known price
@@ -62,8 +70,8 @@ class Analyzer:
                         "old_price": old_price,
                         "new_price": current_price,
                         "price_change_24h": coin.get("price_change_percentage_24h_in_currency", 0) or 0,
-                        "volume": coin.get("total_volume", 0),
-                        "market_cap": coin.get("market_cap", 0),
+                        "volume": volume,
+                        "market_cap": market_cap,
                     })
                     self.last_alert_time[coin_id] = now
 
@@ -71,6 +79,73 @@ class Analyzer:
             self.last_prices[coin_id] = current_price
 
         return alerts
+
+    # ─── Momentum Detection ──────────────────────────────────
+
+    def detect_momentum(self, market_data):
+        """
+        Track coins that are consistently going up or down.
+        Returns alerts for coins with 5+ consecutive cycles in same direction.
+        """
+        momentum_alerts = []
+        now = time.time()
+
+        for coin in market_data:
+            coin_id = coin.get("id", coin.get("symbol", ""))
+            symbol = coin.get("symbol", "???").upper()
+            current_price = coin.get("current_price", 0)
+            volume = coin.get("total_volume", 0) or 0
+
+            if not current_price or volume < 10000:
+                continue
+
+            # Track price direction changes
+            if coin_id in self.last_prices:
+                old = self.last_prices.get(coin_id, current_price)
+                if old > 0:
+                    change = ((current_price - old) / old) * 100
+                    direction = 1 if change > 0.1 else (-1 if change < -0.1 else 0)
+
+                    if direction != 0:
+                        history = self.momentum_history.get(coin_id, [])
+                        history.append(direction)
+                        # Keep last 10 cycles
+                        self.momentum_history[coin_id] = history[-10:]
+
+                        # Check for 5+ consecutive same-direction moves
+                        if len(history) >= 5:
+                            last_5 = history[-5:]
+                            if all(d == 1 for d in last_5):
+                                # Cooldown: 1 hour per coin
+                                if now - self.last_momentum_alert.get(coin_id, 0) > 3600:
+                                    self.last_momentum_alert[coin_id] = now
+                                    change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
+                                    momentum_alerts.append({
+                                        "coin_id": coin_id,
+                                        "symbol": symbol,
+                                        "name": coin.get("name", coin.get("symbol_display", symbol)),
+                                        "price": current_price,
+                                        "direction": "PUMPING 🚀",
+                                        "streak": len([d for d in history if d == 1]),
+                                        "change_24h": change_24h,
+                                        "volume": volume,
+                                    })
+                            elif all(d == -1 for d in last_5):
+                                if now - self.last_momentum_alert.get(coin_id, 0) > 3600:
+                                    self.last_momentum_alert[coin_id] = now
+                                    change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
+                                    momentum_alerts.append({
+                                        "coin_id": coin_id,
+                                        "symbol": symbol,
+                                        "name": coin.get("name", coin.get("symbol_display", symbol)),
+                                        "price": current_price,
+                                        "direction": "DUMPING 📉",
+                                        "streak": len([d for d in history if d == -1]),
+                                        "change_24h": change_24h,
+                                        "volume": volume,
+                                    })
+
+        return momentum_alerts
 
     # ─── RSI Calculation ─────────────────────────────────────
 
@@ -244,7 +319,7 @@ class Analyzer:
             # Typical ratio is ~0.03-0.05. Spikes go above 0.15
             if vol_ratio > 0.15:
                 spikes.append({
-                    "coin_id": coin["id"],
+                    "coin_id": coin.get("id", coin.get("symbol", "")),
                     "name": coin.get("name", ""),
                     "symbol": coin.get("symbol", "").upper(),
                     "volume": volume,
@@ -348,7 +423,8 @@ class Analyzer:
     # ─── Analyze Dropped Coins ───────────────────────────────
 
     async def find_buy_opportunities(self, market_data, coingecko_client, force_scan=False):
-        """Find coins that dropped significantly and might be good buys."""
+        """Find coins that dropped significantly and might be good buys.
+        Works with both CoinGecko and Binance data formats."""
         opportunities = []
 
         for coin in market_data:
@@ -356,13 +432,17 @@ class Analyzer:
             if not force_scan and change_24h > -3:  # Only look at drops > 3% unless forced
                 continue
 
-            # Pace out requests to avoid CoinGecko 429
-            import asyncio
-            await asyncio.sleep(1.5)
-            
-            # Get RSI
-            chart_data = await coingecko_client.get_coin_chart(coin["id"], days=14)
-            rsi = self.calculate_rsi(chart_data) if chart_data else None
+            coin_id = coin.get("id", "")
+            symbol = coin.get("symbol", "???")
+            is_binance = coin.get("source") == "binance"
+
+            # Get RSI only if we have a CoinGecko ID (skip for Binance data)
+            rsi = None
+            if coin_id and not is_binance:
+                import asyncio
+                await asyncio.sleep(1.5)
+                chart_data = await coingecko_client.get_coin_chart(coin_id, days=14)
+                rsi = self.calculate_rsi(chart_data) if chart_data else None
 
             score, reasons = self.score_buy_opportunity(coin, rsi)
 
@@ -371,9 +451,9 @@ class Analyzer:
             
             if score >= min_score:
                 opportunities.append({
-                    "coin_id": coin["id"],
-                    "name": coin.get("name", ""),
-                    "symbol": coin.get("symbol", "").upper(),
+                    "coin_id": coin_id or symbol,
+                    "name": coin.get("name", coin.get("symbol_display", symbol.upper())),
+                    "symbol": symbol.upper(),
                     "price": coin.get("current_price", 0),
                     "change_24h": change_24h,
                     "rsi": rsi,
@@ -385,7 +465,7 @@ class Analyzer:
 
         # Sort by score (highest first)
         opportunities.sort(key=lambda x: x["score"], reverse=True)
-        return opportunities[:5]  # Top 5 opportunities
+        return opportunities[:10]  # Top 10 opportunities
 
     # ─── Check Custom Price Alerts ───────────────────────────
 
@@ -394,7 +474,7 @@ class Analyzer:
         triggered = []
         active_alerts = await self.db.get_active_alerts()
 
-        price_map = {c["id"]: c["current_price"] for c in market_data if c.get("current_price")}
+        price_map = {c.get("id", c.get("symbol", "")): c["current_price"] for c in market_data if c.get("current_price")}
 
         for alert in active_alerts:
             coin_id = alert["coin_id"]
