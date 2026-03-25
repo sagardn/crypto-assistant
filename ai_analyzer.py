@@ -394,13 +394,13 @@ Fear & Greed: {fear_greed['value'] if fear_greed else 'N/A'} ({fear_greed['class
 
 Provide:
 1. Market sentiment summary (2-3 lines)
-2. Key observations (4-5 bullet points)
-3. Sector analysis (DeFi, L1s, memes, AI tokens)
-4. Short-term outlook (bullish/bearish/neutral)
-5. Risk level (Low/Medium/High)
-6. Key levels to watch for BTC & ETH"""
+2. Key observations (3-4 bullet points)
+3. Short-term outlook (bullish/bearish/neutral)
+4. Risk level (Low/Medium/High)
 
-        return await self._query(prompt, max_tokens=800, prefer_deep=True)
+STRICT: Keep your ENTIRE response under 200 words. Be ultra-concise."""
+
+        return await self._query(prompt, max_tokens=300, prefer_deep=True)
 
     async def analyze_crash(self, crash_signals, market_data, fear_greed):
         """AI crash analysis."""
@@ -422,15 +422,15 @@ Top 10 Coins (1h change):
 Fear & Greed: {fear_greed['value'] if fear_greed else 'N/A'} ({fear_greed['classification'] if fear_greed else 'N/A'})
 
 Provide:
-1. Crash severity assessment (1-10)
-2. Likely causes (macro, whale activity, liquidations)
-3. Historical comparison
-4. Action recommendations (hold/sell/buy the dip)
-5. Recovery timeline estimate
-6. Key support levels
+1. Crash severity (1-10)
+2. Likely causes (1-2 sentences)
+3. Action recommendation (hold/sell/buy)
+4. Recovery outlook
+
+STRICT: Keep your ENTIRE response under 200 words. Be ultra-concise.
 ⚠️ Always include risk disclaimer"""
 
-        return await self._query(prompt, max_tokens=800, prefer_deep=True)
+        return await self._query(prompt, max_tokens=300, prefer_deep=True)
 
     async def analyze_buy_opportunity(self, opportunity):
         """AI analysis of buy opportunity — fast."""
@@ -501,14 +501,14 @@ Invested: ${total_invested:,.2f}
 P&L: ${total_value - total_invested:,.2f} ({((total_value - total_invested) / total_invested * 100) if total_invested else 0:+.1f}%)
 
 Provide:
-1. Portfolio health assessment
-2. Diversification analysis
-3. Risk exposure evaluation
-4. Rebalancing suggestions
-5. Top recommendation
+1. Portfolio health (1-2 lines)
+2. Top risk and top opportunity
+3. One key rebalancing suggestion
+
+STRICT: Keep your ENTIRE response under 200 words. Be ultra-concise.
 ⚠️ Not financial advice"""
 
-        return await self._query(prompt, max_tokens=600, prefer_deep=True)
+        return await self._query(prompt, max_tokens=300, prefer_deep=True)
 
     async def analyze_specific_coin(self, coin_data, chart_prices=None, rsi=None):
         """Deep analysis of a specific coin — always uses deepest available AI."""
@@ -547,15 +547,13 @@ RSI (14 Daily): {rsi if rsi else 'N/A'}
 TASK:
 1. Predict direction (UP / DOWN / SIDEWAYS)
 2. Give confidence level (%)
-3. Provide ENTRY price
-4. Provide STOP LOSS
-5. Provide TAKE PROFIT levels (TP1, TP2)
-6. Keep reasoning incredibly SHORT (max 2 sentences).
+3. Provide ENTRY, STOP LOSS, TP1, TP2 prices
+4. Max 2 sentences of reasoning.
 
-Be precise. Avoid generic answers. Keep the entire response extremely brief and concise."""
+STRICT: Keep your ENTIRE response under 200 words. Be ultra-concise."""
 
         # User requested: "search on google and analyze with all ai then"
-        return await self._query_consensus(prompt, max_tokens=800)
+        return await self._query_consensus(prompt, max_tokens=300)
 
     async def analyze_quick_direction(self, coin_data):
         """Very fast consensus prediction for Target Hit alerts."""
