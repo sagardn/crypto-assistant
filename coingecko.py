@@ -159,7 +159,9 @@ class CoinGeckoClient:
                 "price_change_percentage": "1h,24h,7d"
             })
             if data:
-                all_data.extend(data)
+                STABLECOINS = {"USDT", "USDC", "USDE", "DAI", "FDUSD", "TUSD", "USDD", "PYUSD", "EURI"}
+                filtered = [c for c in data if c.get("symbol", "").upper() not in STABLECOINS]
+                all_data.extend(filtered)
             if page < pages:
                 await asyncio.sleep(self._rate_limit_delay)
 

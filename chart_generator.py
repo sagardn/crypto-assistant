@@ -153,7 +153,7 @@ class ChartGenerator:
                      fontsize=8, va='bottom', alpha=0.7)
 
         # Main chart formatting
-        title = f"📊 {coin_name} ({symbol.upper()}) — {days}D Chart"
+        title = f"{coin_name} ({symbol.upper()}) — {days}D Chart"
         ax_main.set_title(title, fontsize=14, fontweight='bold', pad=10)
         ax_main.grid(True, alpha=0.3)
         ax_main.yaxis.set_major_formatter(mticker.FormatStrFormatter('$%.2f'))
@@ -240,7 +240,7 @@ class ChartGenerator:
                     bbox=dict(boxstyle='round,pad=0.3', facecolor=DARK_PANEL,
                               edgecolor=BLUE, alpha=0.8))
 
-        ax.set_title(f"📈 {coin_name} ({symbol.upper()}) — {days}D Price",
+        ax.set_title(f"{coin_name} ({symbol.upper()}) — {days}D Price",
                      fontsize=14, fontweight='bold', pad=10)
         ax.grid(True, alpha=0.3)
         ax.yaxis.set_major_formatter(mticker.FormatStrFormatter('$%.4f'))

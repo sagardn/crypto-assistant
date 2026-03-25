@@ -8,6 +8,7 @@ import logging
 import signal
 import sys
 import time
+import json
 from datetime import datetime
 
 from config import (
@@ -180,8 +181,52 @@ class CryptoMonitor:
                 if self.telegram.alert_settings.get("price_alerts", True):
                     alerts = self.analyzer.detect_price_changes(market_data)
                     for alert in alerts:
-                        log(f"🔔 ALERT: {alert['symbol']} {alert['direction']} {alert['pct_change']}%")
-                        await self.telegram.send_price_alert(alert)
+                        change_24h = alert.get("price_change_24h", 0)
+                        
+                        # User requested strict filtering: alert only if bouncing UP >= 2% after a >9% drop
+                        if alert["direction"] == "UP" and change_24h <= -9.0 and alert["pct_change"] >= 2.0:
+                            log(f"🔔 POTENTIAL BOUNCE: {alert['symbol']} up {alert['pct_change']}% after {change_24h:.1f}% drop")
+                            
+                            is_buy = False
+                            ai_analysis = None
+                            
+                            if self.ai_analyzer.is_configured():
+                                opp = {
+                                    "coin_id": alert["coin_id"],
+                                    "name": alert["name"],
+                                    "symbol": alert["symbol"],
+                                    "price": alert["new_price"],
+                                    "change_24h": change_24h,
+                                    "rsi": "N/A",
+                                    "score": 0,
+                                    "reasons": [f"Deep Dip Bounce: {alert['pct_change']}% UP after {change_24h:.1f}% DOWN"],
+                                    "volume": alert.get("volume", 0),
+                                    "market_cap": alert.get("market_cap", 0)
+                                }
+                                await asyncio.sleep(1)
+                                ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
+                                if ai_analysis:
+                                    try:
+                                        clean = ai_analysis.strip()
+                                        if clean.startswith("```json"): clean = clean[7:]
+                                        elif clean.startswith("```"): clean = clean[3:]
+                                        if clean.endswith("```"): clean = clean[:-3]
+                                        ai_data = json.loads(clean.strip())
+                                        if ai_data.get("trade", "").upper() == "YES":
+                                            is_buy = True
+                                            opp["ai_data"] = ai_data
+                                    except Exception as e:
+                                        logger.error(f"Bounce AI parse error: {e}")
+                                
+                                if is_buy:
+                                    log(f"🔔 AI APPROVED BOUNCE: {alert['symbol']}")
+                                    await self.telegram.send_buy_suggestion(opp, ai_analysis)
+                        elif abs(alert["pct_change"]) >= 2.5:
+                            # Send standard price alert for massive whale pumps/dumps (>2.5% flash move)
+                            await self.telegram.send_price_alert(alert)
+                        else:
+                            # Skip normal small price fluctuations to reduce noise
+                            continue
 
                 # 4. Fetch global data & check crash
                 global_data = await self.coingecko.get_global_data()
@@ -238,12 +283,10 @@ class CryptoMonitor:
                                 "volume": m["volume"],
                                 "market_cap": m.get("market_cap", 0)
                             }
-                            import asyncio
                             await asyncio.sleep(1)
                             ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
                             if ai_analysis:
                                 try:
-                                    import json
                                     clean = ai_analysis.strip()
                                     if clean.startswith("```json"): clean = clean[7:]
                                     elif clean.startswith("```"): clean = clean[3:]
@@ -256,6 +299,8 @@ class CryptoMonitor:
                                     m['direction'] = f"{m['direction']} ✨ AI Verified"
                                 except Exception as e:
                                     logger.error(f"Momentum AI parse error: {e}")
+                            else:
+                                await self.telegram.send_message(f"⚠️ <b>AI API Error:</b> Engine failed to verify momentum on {m['symbol']}.")
                                     
                         await self.telegram.send_momentum_alert(m)
 
@@ -276,7 +321,6 @@ class CryptoMonitor:
                             continue
                         self.last_buy_alert[opp["coin_id"]] = now
                         
-                        import json
                         ai_analysis = None
                         is_buy = False
                         if self.ai_analyzer.is_configured():
@@ -297,6 +341,8 @@ class CryptoMonitor:
                                             opp["auto_trade_direction"] = "short"
                                 except Exception as e:
                                     logger.error(f"Failed to parse AI JSON: {e} | Raw: {ai_analysis[:50]}")
+                            else:
+                                await self.telegram.send_message(f"⚠️ <b>AI API Error:</b> Hourly market scan failed to analyze {opp['symbol']}.")
                         
                         await self.telegram.send_buy_suggestion(opp, ai_analysis)
 

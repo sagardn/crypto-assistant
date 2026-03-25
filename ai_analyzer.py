@@ -12,10 +12,12 @@ import json
 import logging
 from config import (
     GROQ_API_KEY, GROQ_MODEL, GROQ_API_URL,
-    OPENROUTER_API_KEY, OPENROUTER_MODEL, OPENROUTER_API_URL,
+    OPENROUTER_API_KEY, OPENROUTER_API_KEY_2,
+    OPENROUTER_MODEL_1, OPENROUTER_MODEL_2, OPENROUTER_MODEL_3, OPENROUTER_API_URL,
     CEREBRAS_API_KEY, CEREBRAS_MODEL, CEREBRAS_API_URL,
     GEMINI_API_KEY, GEMINI_API_URL,
-    NVIDIA_API_KEY, NVIDIA_MODEL, NVIDIA_API_URL
+    NVIDIA_API_KEY, NVIDIA_MODEL, NVIDIA_API_URL,
+    GITHUB_API_KEY, GITHUB_API_KEY_2, GITHUB_MODEL, GITHUB_API_URL
 )
 
 logger = logging.getLogger("crypto.ai")
@@ -33,10 +35,13 @@ SYSTEM_PROMPT = (
 class AIAnalyzer:
     def __init__(self):
         self.groq_key = GROQ_API_KEY
-        self.openrouter_key = OPENROUTER_API_KEY
+        self.or_key_1 = OPENROUTER_API_KEY
+        self.or_key_2 = OPENROUTER_API_KEY_2
         self.cerebras_key = CEREBRAS_API_KEY
         self.gemini_key = GEMINI_API_KEY
         self.nvidia_key = NVIDIA_API_KEY
+        self.github_key = GITHUB_API_KEY
+        self.github_key_2 = GITHUB_API_KEY_2
         self.session = None
 
     async def _ensure_session(self):
@@ -48,11 +53,11 @@ class AIAnalyzer:
             await self.session.close()
 
     def is_configured(self):
-        return bool(self.groq_key or self.openrouter_key or self.cerebras_key or self.gemini_key or self.nvidia_key)
+        return bool(self.groq_key or self.or_key_1 or self.or_key_2 or self.cerebras_key or self.gemini_key or self.nvidia_key or self.github_key or self.github_key_2)
 
     # ─── Generic OpenAI-compatible query ─────────────────────
 
-    async def _query_openai_compat(self, api_url, api_key, model, prompt, max_tokens=500, extra_headers=None, retries=3):
+    async def _query_openai_compat(self, api_url, api_key, model, prompt, max_tokens=500, extra_headers=None, retries=3, **kwargs):
         """Query any OpenAI-compatible chat completions API."""
         if not api_key:
             return None
@@ -74,6 +79,7 @@ class AIAnalyzer:
             "max_tokens": max_tokens,
             "temperature": 0.3,
         }
+        payload.update(kwargs)
 
         for attempt in range(retries):
             try:
@@ -114,10 +120,41 @@ class AIAnalyzer:
             GROQ_API_URL, self.groq_key, GROQ_MODEL, prompt, max_tokens
         )
 
-    async def _query_openrouter(self, prompt, max_tokens=800):
+    async def _query_github(self, prompt, max_tokens=500):
+        # Try first key
+        res = await self._query_openai_compat(
+            GITHUB_API_URL, self.github_key, GITHUB_MODEL, prompt, max_tokens
+        )
+        if res:
+            return res
+        # Fallback to second key if the first fails (e.g. rate limit)
+        if self.github_key_2:
+            return await self._query_openai_compat(
+                GITHUB_API_URL, self.github_key_2, GITHUB_MODEL, prompt, max_tokens
+            )
+        return None
+
+    async def _query_or_1(self, prompt, max_tokens=800):
         return await self._query_openai_compat(
-            OPENROUTER_API_URL, self.openrouter_key, OPENROUTER_MODEL, prompt, max_tokens,
-            extra_headers={"HTTP-Referer": "https://crypto-analyzer.local"}
+            OPENROUTER_API_URL, self.or_key_1, OPENROUTER_MODEL_1, prompt, max_tokens,
+            extra_headers={"HTTP-Referer": "https://crypto-analyzer.local"},
+            reasoning={"enabled": True}
+        )
+
+    async def _query_or_2(self, prompt, max_tokens=800):
+        # Use second API key if available, else fallback to first
+        key = self.or_key_2 if self.or_key_2 else self.or_key_1
+        return await self._query_openai_compat(
+            OPENROUTER_API_URL, key, OPENROUTER_MODEL_2, prompt, max_tokens,
+            extra_headers={"HTTP-Referer": "https://crypto-analyzer.local"},
+            reasoning={"enabled": True}
+        )
+
+    async def _query_or_3(self, prompt, max_tokens=800):
+        return await self._query_openai_compat(
+            OPENROUTER_API_URL, self.or_key_1, OPENROUTER_MODEL_3, prompt, max_tokens,
+            extra_headers={"HTTP-Referer": "https://crypto-analyzer.local"},
+            reasoning={"enabled": True}
         )
 
     async def _query_cerebras(self, prompt, max_tokens=800):
@@ -217,7 +254,7 @@ class AIAnalyzer:
                             reasoning = delta.get("reasoning_content", "")
                             full = ""
                             if reasoning:
-                                full += f"🤔 **Reasoning:**\n{reasoning}\n\n"
+                                full += f"🤔 **Reasoning:**\n{reasoning[:300]}...\n\n"
                             full += content
                             return full
                     elif resp.status == 429:
@@ -246,14 +283,14 @@ class AIAnalyzer:
     async def _query(self, prompt, max_tokens=500, prefer_deep=False):
         """Query AI with automatic fallback: try best engine first, then fallback."""
         if prefer_deep:
-            # For deep analysis: Nvidia → OpenRouter → Gemini → Cerebras → Groq
-            for fn in [self._query_nvidia, self._query_openrouter, self._query_gemini, self._query_cerebras, self._query_groq]:
+            # For deep analysis: GitHub → Nvidia → OR_1 → OR_2 → OR_3 → Gemini → Cerebras → Groq
+            for fn in [self._query_github, self._query_nvidia, self._query_or_1, self._query_or_2, self._query_or_3, self._query_gemini, self._query_cerebras, self._query_groq]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
         else:
-            # For fast updates: Nvidia → Gemini → Groq → Cerebras → OpenRouter
-            for fn in [self._query_nvidia, self._query_gemini, self._query_groq, self._query_cerebras, self._query_openrouter]:
+            # For fast updates: GitHub → Nvidia → OR_1 → Gemini → Groq → Cerebras
+            for fn in [self._query_github, self._query_nvidia, self._query_or_1, self._query_gemini, self._query_groq, self._query_cerebras, self._query_or_2, self._query_or_3]:
                 result = await fn(prompt, max_tokens=max_tokens)
                 if result:
                     return result
@@ -265,15 +302,23 @@ class AIAnalyzer:
         tasks = []
         names = []
 
+        if self.github_key:
+            tasks.append(self._query_github(prompt, max_tokens))
+            names.append("GitHub Models AI")
         if self.nvidia_key:
             tasks.append(self._query_nvidia(prompt, max_tokens))
             names.append("Nvidia DeepSeek V3")
         if self.gemini_key:
             tasks.append(self._query_gemini(prompt, max_tokens//2))
             names.append("Gemini 1.5")
-        if self.openrouter_key:
-            tasks.append(self._query_openrouter(prompt, max_tokens//2))
-            names.append("DeepSeek V3 (OpenRouter)")
+        if self.or_key_1:
+            tasks.append(self._query_or_1(prompt, max_tokens//2))
+            names.append("Gemini 3.1 Pro (OR)")
+            tasks.append(self._query_or_3(prompt, max_tokens//2))
+            names.append("DeepSeek R1 (OR)")
+        if self.or_key_2:
+            tasks.append(self._query_or_2(prompt, max_tokens//2))
+            names.append("GLM-5 (OR)")
         if self.cerebras_key:
             tasks.append(self._query_cerebras(prompt, max_tokens//2))
             names.append("Llama 3.3 (Cerebras)")
@@ -310,10 +355,13 @@ class AIAnalyzer:
             + "\n".join(valid_responses) +
             "\n=== END ANALYSES ===\n\n"
             "Provide the final Master Analysis using clear markdown, emojis, and bullet points. "
-            "Keep it highly actionable and authoritative. ⚠️ Always end with a risk disclaimer."
+            "CRITICAL RULES:\n"
+            "1. Your entire response MUST be under 200 words total.\n"
+            "2. Keep it highly actionable, extremely concise, and authoritative.\n"
+            "3. ⚠️ Always end with a one-sentence risk disclaimer."
         )
 
-        return await self._query(synthesis_prompt, max_tokens=max_tokens, prefer_deep=True)
+        return await self._query(synthesis_prompt, max_tokens=300, prefer_deep=False)
 
 
     # ─── Analysis Methods ────────────────────────────────────
@@ -400,7 +448,7 @@ Signal Reasons:
 {chr(10).join(f'- {r}' for r in opportunity['reasons'])}
 
 Provide ONLY valid JSON output using this exact format (no markdown, no extra text):
-{
+{{
   "trade": "YES/NO",
   "direction": "LONG/SHORT",
   "entry": "price target",
@@ -409,7 +457,7 @@ Provide ONLY valid JSON output using this exact format (no markdown, no extra te
   "tp2": "price target 2",
   "confidence": "percentage 0-100",
   "track": "YES/NO"
-}
+}}
 
 Rules:
 * Only select coins with strong momentum or reversal signals
@@ -494,19 +542,20 @@ Market Cap: ${mcap/1e9:.2f}B
 RSI (14 Daily): {rsi if rsi else 'N/A'}
 {price_history}
 
-*Note: Use your Web Search tools to look up the LIVE 5m/15m/1h RSI, EMA (20, 50, 200), Support/Resistance, BTC Trend, Funding Rate, Open Interest, and Exchange Inflow/Outflow to complete the analysis!*
+*Note: Use your Web Search tools (search on Google) for the latest news, catalysts, and events for {symbol}! Also look up LIVE RSI, EMAs, Support/Resistance, and Funding Rates!*
 
 TASK:
 1. Predict direction (UP / DOWN / SIDEWAYS)
 2. Give confidence level (%)
 3. Provide ENTRY price
 4. Provide STOP LOSS
-5. Provide TAKE PROFIT levels (TP1, TP2, TP3)
-6. Explain reasoning briefly like a pro trader
+5. Provide TAKE PROFIT levels (TP1, TP2)
+6. Keep reasoning incredibly SHORT (max 2 sentences).
 
-Be precise. Avoid generic answers. Think step-by-step."""
+Be precise. Avoid generic answers. Keep the entire response extremely brief and concise."""
 
-        return await self._query_consensus(prompt, max_tokens=1000)
+        # User requested: "search on google and analyze with all ai then"
+        return await self._query_consensus(prompt, max_tokens=800)
 
     async def analyze_quick_direction(self, coin_data):
         """Very fast consensus prediction for Target Hit alerts."""

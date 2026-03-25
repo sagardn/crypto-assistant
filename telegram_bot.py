@@ -213,7 +213,7 @@ class TelegramBot:
 
         # Always show MCap
         mcap_fmt = format_number(mcap) if mcap > 0 else "N/A"
-        msg = f"{emoji} {sym} {change_pct_str} | {current_fmt} → {old_fmt} | 📈 24h: {chg_24h} | Vol: {vol_fmt} | MCap: {mcap_fmt}"
+        msg = f"{emoji} <b>{sym}/USDT</b> {change_pct_str} | {current_fmt} → {old_fmt} | 📈 24h: {chg_24h} | Vol: {vol_fmt} | MCap: {mcap_fmt}"
         await self.send_message(msg)
 
     async def send_momentum_alert(self, m):
@@ -223,7 +223,7 @@ class TelegramBot:
         price_fmt = format_number(m["price"])
         vol_fmt = format_number(m["volume"])
         chg_24h = f"{m.get('change_24h', 0):+.1f}%"
-        msg = f"{emoji} <b>{sym}</b> {m['direction']} | {price_fmt} | Streak: {m['streak']} cycles | 24h: {chg_24h} | Vol: {vol_fmt}"
+        msg = f"{emoji} <b>{sym}/USDT</b> {m['direction']} | {price_fmt} | Streak: {m['streak']} cycles | 24h: {chg_24h} | Vol: {vol_fmt}"
         await self.send_message(msg)
 
     async def send_crash_alert(self, crash_signals, market_data, fear_greed, ai_analysis=None):
@@ -251,7 +251,7 @@ class TelegramBot:
     async def send_buy_suggestion(self, opp, ai_analysis=None):
         icon = get_coin_icon(opp.get('coin_id', ''), opp['symbol'])
         msg = (
-            f"{icon} 💡 <b>BUY OPPORTUNITY: {opp['name']} ({opp['symbol']})</b>\n\n"
+            f"{icon} 💡 <b>BUY OPPORTUNITY: {opp['name']} ({opp['symbol']}/USDT)</b>\n\n"
             f"💰 Price: {format_number(opp['price'])}\n"
             f"📉 24h Drop: {opp['change_24h']:.1f}%\n"
             f"📊 RSI: {opp.get('rsi', 'N/A')}\n"
@@ -315,7 +315,7 @@ class TelegramBot:
         vm_pct = spike.get('vol_ratio', 0) * 100
         change_24h = f"{spike.get('price_change_24h', 0):+.1f}%"
 
-        msg = f"🟢 {coin_emoji} {sym} ({price_fmt}) | Vol: {vol_fmt} | V/M: {vm_pct:.2f}% | 📈 {change_24h}"
+        msg = f"🟢 {coin_emoji} <b>{sym}/USDT</b> ({price_fmt}) | Vol: {vol_fmt} | V/M: {vm_pct:.2f}% | 📈 {change_24h}"
         await self.send_message(msg)
 
     async def send_price_target_hit(self, alert_data):
@@ -531,7 +531,10 @@ class TelegramBot:
         if self.ai_analyzer and self.ai_analyzer.is_configured():
             ai = await self.ai_analyzer.analyze_market_overview(data, global_data, fear_greed)
             if ai:
-                await update.message.reply_html(f"🤖 <b>AI Analysis:</b>\n\n{ai}")
+                import html
+                await update.message.reply_html(f"🤖 <b>AI Analysis:</b>\n\n{html.escape(ai)}")
+            else:
+                await update.message.reply_text("❌ AI Analysis failed (Rate limited or API error). Please check console logs.")
 
     async def cmd_top(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._auth_check(update): return
@@ -1034,7 +1037,7 @@ class TelegramBot:
             label = f"⚡F({leverage}x){dir_label}" if trade_type == "futures" else "📈S"
             target_price = entry - rng if direction == "short" else entry + rng
             msg += (
-                f"{emoji} {label} <b>{symbol}</b>\n"
+                f"{emoji} {label} <b>{symbol}/USDT</b>\n"
                 f"   Entry: ${entry:,.4f} | Now: ${current:,.4f}\n"
                 f"   P&L: <b>{pnl_text}</b>\n"
                 f"   Range: ${rng:,.4f} | Target: ${target_price:,.4f}\n\n"
@@ -1160,7 +1163,10 @@ class TelegramBot:
         if self.ai_analyzer and self.ai_analyzer.is_configured():
             ai = await self.ai_analyzer.analyze_specific_coin(coin, chart_data, rsi)
             if ai:
-                await reply_func(f"🤖 <b>AI Analysis — {coin_symbol}:</b>\n\n{ai}")
+                import html
+                await reply_func(f"🤖 <b>AI Analysis — {coin_symbol}:</b>\n\n{html.escape(ai)}")
+            else:
+                await reply_func("❌ AI Analysis failed (Model not found, rate limit, or API error). Please check the console logs.")
         else:
             await reply_func(
                 "💡 Set GROQ_API_KEY in config.py for AI-powered insights!\n"
@@ -1192,43 +1198,58 @@ class TelegramBot:
             is_fallback = True
             
         if not opps:
-            await update.message.reply_text("❌ No actionable buy opportunities found right now.")
+            await update.message.reply_text(
+                "❌ No algorithmic buy opportunities found right now.\n\n"
+                "<i>(No coins meet the strict volatility, volume, and momentum thresholds for a safe entry.)</i>",
+                parse_mode="HTML"
+            )
             return
             
-        await update.message.reply_text("🔎 Analyzing top potential setups with AI...")
+        active_trades = await self.db.get_active_trades()
+        active_symbols = [t.get("symbol", "").lower() for t in active_trades]
         
-        valid_opps = 0
-        for opp in opps[:3]:
-            ai_analysis = None
-            if self.ai_analyzer and self.ai_analyzer.is_configured():
-                import asyncio
-                await asyncio.sleep(1)
-                ai_analysis = await self.ai_analyzer.analyze_buy_opportunity(opp)
+        if not hasattr(self, 'scan_history'):
+            self.scan_history = {}
+            
+        now = __import__('time').time()
+        
+        best_opp = None
+        for opp in opps:
+            sym = opp['symbol'].lower()
+            if sym in active_symbols:
+                continue
                 
-                # Check for strict AI filter if fallback
-                if ai_analysis and is_fallback:
-                    try:
-                        import json
-                        clean = ai_analysis.strip()
-                        if clean.startswith("```json"): clean = clean[7:]
-                        elif clean.startswith("```"): clean = clean[3:]
-                        if clean.endswith("```"): clean = clean[:-3]
-                        ai_data = json.loads(clean.strip())
-                        if ai_data.get("trade", "").upper() != "YES":
-                            continue # Skip bad setups to prevent spam
-                        opp["ai_data"] = ai_data
-                    except Exception as e:
-                        logger.error(f"Scan fallback AI parse error: {e}")
-                        continue
-                        
-            valid_opps += 1
-            if is_fallback:
-                opp["reasons"].insert(0, "✨ AI-Filtered Setup")
-            await self.send_buy_suggestion(opp, ai_analysis)
+            # 4 hour cooldown per scanned coin to prevent spam
+            if now - self.scan_history.get(sym, 0) < 14400:
+                continue
+                
+            best_opp = opp
+            self.scan_history[sym] = now
+            break
+            
+        if not best_opp:
+            await update.message.reply_text(
+                "❌ All top opportunities are already in active trades or were recently scanned.",
+                parse_mode="HTML"
+            )
+            return
 
-        if valid_opps == 0:
-            await update.message.reply_text("❌ No actionable buy opportunities found right now after AI filtering.")
+        symbol = best_opp['symbol']
+        reasons = ", ".join(best_opp['reasons'])
+        
+        await update.message.reply_html(
+            f"🎯 <b>TOP OPPORTUNITY FOUND: {symbol.upper()}/USDT</b>\n"
+            f"<i>Reasons: {reasons}</i>\n\n"
+            f"🚀 Initiating ONE-BY-ONE deep consensus analysis across ALL AI models (with Google Search enabled)..."
+        )
+        
+        # Directly leverage the deep consensus command
+        async def reply(text):
+            await update.message.reply_html(text)
+            
+        await self._analyze_coin(symbol, reply)
 
+    async def cmd_analyze_coin(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /analyze <coin> command."""
         if not context.args:
             await update.message.reply_html(

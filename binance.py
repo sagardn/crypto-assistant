@@ -60,6 +60,7 @@ class BinanceClient:
             return []
 
         # Filter to USDT pairs only and format like CoinGecko
+        STABLECOINS = {"USDT", "USDC", "USDE", "DAI", "FDUSD", "TUSD", "USDD", "PYUSD", "EURI"}
         results = []
         for ticker in data:
             symbol = ticker.get("symbol", "")
@@ -67,6 +68,9 @@ class BinanceClient:
                 continue
 
             base = symbol.replace("USDT", "")
+            if base.upper() in STABLECOINS:
+                continue
+                
             price = float(ticker.get("lastPrice", 0))
             if price <= 0:
                 continue

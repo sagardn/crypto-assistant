@@ -473,10 +473,19 @@ class Analyzer:
         for coin in market_data:
             volume = coin.get("total_volume", 0)
             market_cap = coin.get("market_cap", 0)
-            if not volume or not market_cap or market_cap < 50_000_000:
+            
+            if not volume:
                 continue
                 
-            vol_ratio = volume / market_cap
+            if market_cap == 0:
+                if volume < 15_000_000:  # Require 15M+ daily volume if from Binance
+                    continue
+                vol_ratio = 0.1  # Virtual vol ratio to pass filters
+            else:
+                if market_cap < 50_000_000:
+                    continue
+                vol_ratio = volume / market_cap
+                
             change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
             
             # Look for high volume coins that are moving
