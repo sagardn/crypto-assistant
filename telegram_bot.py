@@ -880,14 +880,19 @@ class TelegramBot:
                 leverage = int(extra_args[i+1])
                 trade_type = "futures"
 
-        # Parse optional investment/margin amount ($X or just a number after flags)
+        # Parse optional investment/margin amount ($X or bare X as last arg)
         investment_amount = 0
-        for arg in extra_args:
-            if arg.startswith("$"):
-                try:
-                    investment_amount = float(arg[1:])
-                except ValueError:
-                    pass
+        for arg in reversed(extra_args):
+            cleaned = arg.lstrip("$")
+            try:
+                val = float(cleaned)
+                # Skip if this was already consumed as leverage
+                if val == leverage:
+                    continue
+                investment_amount = val
+                break
+            except ValueError:
+                continue
 
         if trade_type == "futures" and leverage is None:
             from config import FUTURES_LEVERAGE
