@@ -673,3 +673,82 @@ End your response with a clear '🔮 **PREDICTION: UP**' or '🔮 **PREDICTION: 
                     continue
                 return None
         return None
+
+    # ─── General AI Chat ─────────────────────────────────────
+
+    CHAT_SYSTEM_PROMPT = (
+        "You are a helpful AI assistant with deep crypto market expertise, but you can discuss anything. "
+        "For crypto questions, provide actionable analysis with data and risk disclaimers. "
+        "For general questions, be helpful, concise, and accurate. "
+        "Use emojis for clarity. Keep responses under 500 words. "
+        "Format with bullet points and bold for readability."
+    )
+
+    async def chat(self, messages, max_tokens=800):
+        """
+        General AI chat with conversation history.
+
+        Args:
+            messages: list of {"role": "user"/"assistant", "content": "..."} dicts
+            max_tokens: max response length
+
+        Returns:
+            AI response string, or None on failure
+        """
+        if not self.is_configured():
+            return None
+
+        await self._ensure_session()
+
+        full_messages = [{"role": "system", "content": self.CHAT_SYSTEM_PROMPT}] + messages
+
+        # Try providers in order: Groq → GitHub → OpenRouter → Cerebras → NVIDIA
+        providers = [
+            (GROQ_API_URL, self.groq_key, GROQ_MODEL, None),
+            (GITHUB_API_URL, self.github_key, GITHUB_MODEL, None),
+            (OPENROUTER_API_URL, self.or_key_1, OPENROUTER_MODEL_1,
+             {"HTTP-Referer": "https://crypto-analyzer.app", "X-Title": "CryptoAnalyzer"}),
+            (CEREBRAS_API_URL, self.cerebras_key, CEREBRAS_MODEL, None),
+            (NVIDIA_API_URL, self.nvidia_key, NVIDIA_MODEL, None),
+        ]
+
+        for api_url, api_key, model, extra_headers in providers:
+            if not api_key:
+                continue
+            try:
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json"
+                }
+                if extra_headers:
+                    headers.update(extra_headers)
+
+                payload = {
+                    "model": model,
+                    "messages": full_messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.7,
+                }
+
+                async with self.session.post(
+                    api_url, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=45)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            return choices[0].get("message", {}).get("content", "")
+                    elif resp.status == 429:
+                        logger.warning(f"Chat rate limited on {model}, trying next...")
+                        continue
+                    else:
+                        error = await resp.text()
+                        logger.error(f"Chat API error {resp.status} ({model}): {error[:200]}")
+                        continue
+            except Exception as e:
+                logger.error(f"Chat failed ({model}): {e}")
+                continue
+
+        return None
+

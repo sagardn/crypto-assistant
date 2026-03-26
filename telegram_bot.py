@@ -103,6 +103,7 @@ class TelegramBot:
         }
         from config import TRADE_UP_ALERT_INTERVAL_MIN
         self.up_alert_interval = TRADE_UP_ALERT_INTERVAL_MIN  # 0=OFF, else minutes
+        self.chat_history = []  # AI chat conversation history
         self._init_new_modules()
         self._setup_handlers()
 
@@ -152,6 +153,8 @@ class TelegramBot:
         self.app.add_handler(CommandHandler("closeall", self.cmd_closeall))
         self.app.add_handler(CommandHandler("history", self.cmd_history))
         self.app.add_handler(CommandHandler("settings", self.cmd_settings))
+        self.app.add_handler(CommandHandler("ai", self.cmd_ai))
+        self.app.add_handler(CommandHandler("clear", self.cmd_clear))
         # Inline button callbacks
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_settings_toggle, pattern=r"^toggle:"))
@@ -1402,6 +1405,12 @@ class TelegramBot:
         elif text == "⚙️ Settings":
             await self.cmd_settings(update, context)
             return
+
+        # AI chat shortcut: messages starting with "ai " go to AI chat
+        if text.lower().startswith("ai ") and len(text) > 3:
+            context.args = text[3:].split()
+            await self.cmd_ai(update, context)
+            return
             
         async def reply(text):
             await update.message.reply_html(text)
@@ -1419,6 +1428,75 @@ class TelegramBot:
                 )
         except Exception as e:
             logger.error(f"Failed to send photo: {e}")
+
+    # ─── AI Chat Commands ────────────────────────────────────
+
+    async def cmd_ai(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/ai <message> — Chat with AI about crypto or anything."""
+        if not self._auth_check(update):
+            return
+
+        if not context.args:
+            await update.message.reply_html(
+                "🤖 <b>AI Chat</b>\n\n"
+                "<b>Usage:</b>\n"
+                "/ai <your question>\n"
+                "Or just type: <code>ai your question</code>\n\n"
+                "<b>Examples:</b>\n"
+                "/ai is ETH a good buy right now?\n"
+                "/ai explain RSI in simple terms\n"
+                "/ai what's the best DCA strategy?\n\n"
+                "💬 Conversation memory is kept until /clear\n"
+                "🗑️ Use /clear to reset chat history"
+            )
+            return
+
+        if not self.ai_analyzer or not self.ai_analyzer.is_configured():
+            await update.message.reply_text(
+                "❌ No AI API keys configured.\n"
+                "Set GROQ_API_KEY or other AI keys in .env"
+            )
+            return
+
+        user_msg = " ".join(context.args).strip()
+        await update.message.reply_text("🤖 Thinking...")
+
+        # Add user message to history
+        self.chat_history.append({"role": "user", "content": user_msg})
+
+        # Keep history to last 20 messages to stay within token limits
+        if len(self.chat_history) > 20:
+            self.chat_history = self.chat_history[-20:]
+
+        # Query AI with full conversation history
+        response = await self.ai_analyzer.chat(self.chat_history)
+
+        if response:
+            # Add assistant response to history
+            self.chat_history.append({"role": "assistant", "content": response})
+
+            # Telegram max message is 4096 chars
+            if len(response) > 4000:
+                # Split into chunks
+                for i in range(0, len(response), 4000):
+                    chunk = response[i:i+4000]
+                    await update.message.reply_text(chunk)
+            else:
+                await update.message.reply_text(f"🤖 {response}")
+        else:
+            # Remove the failed user message from history
+            self.chat_history.pop()
+            await update.message.reply_text(
+                "❌ AI is unavailable right now (all providers failed or rate limited).\n"
+                "Try again in a minute."
+            )
+
+    async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """/clear — Clear AI chat history."""
+        if not self._auth_check(update):
+            return
+        self.chat_history.clear()
+        await update.message.reply_text("🗑️ Chat history cleared. Starting fresh!")
 
     # ─── /chart Command ──────────────────────────────────────
 
