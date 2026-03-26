@@ -472,7 +472,6 @@ class CryptoMonitor:
             coin_id = trade["coin_id"]
             symbol = trade["symbol"].upper()
             entry = trade["entry_price"]
-            rng = trade["price_range"]
             trade_type = trade.get("trade_type", "spot")
             last_alert = trade.get("last_alert_time", 0)
 
@@ -550,19 +549,10 @@ class CryptoMonitor:
             if trade_type == "futures":
                 last_pnl_pct *= leverage
 
-            loss = abs(pnl_dollars) if pnl_dollars < 0 else 0
-            
-            last_pnl_check = (entry - last_alert_price) if direction == "short" else (last_alert_price - entry)
-            was_max_loss = (last_pnl_check < 0 and abs(last_pnl_check) >= rng)
-            was_target_hit = (last_pnl_check > 0 and last_pnl_check >= rng)
-
-            is_max_loss = (pnl_dollars < 0 and loss >= rng) and not was_max_loss
-            is_target_hit = (pnl_dollars > 0 and pnl_dollars >= rng) and not was_target_hit
-            
             is_milestone = (int(pnl_pct) != int(last_pnl_pct))
 
-            # Only alert on milestones, target hit, max loss, or trailing stop
-            if not (is_milestone or is_target_hit or is_max_loss or is_trailing_stop):
+            # Only alert on milestones or trailing stop
+            if not (is_milestone or is_trailing_stop):
                 continue
 
             # Determine if P&L is improving (UP) or worsening (DOWN)
@@ -572,8 +562,8 @@ class CryptoMonitor:
             if pnl_improving:
                 # UP alert: use configurable interval (0 = OFF)
                 if up_alert_interval == 0:
-                    # UP alerts OFF — only allow target hits / trailing stops
-                    if not (is_target_hit or is_max_loss or is_trailing_stop):
+                    # UP alerts OFF — only allow trailing stops
+                    if not is_trailing_stop:
                         continue
                 else:
                     # UP alerts with custom cooldown
@@ -584,7 +574,20 @@ class CryptoMonitor:
                 if now - last_alert < 120:
                     continue
 
-            # Fetch hourly AI prediction
+            # ── Coded Algorithm Direction Prediction (runs every cycle, free) ──
+            chart_data = None
+            try:
+                chart_data = await self.coingecko.get_coin_chart(coin_id, days=7)
+            except Exception:
+                pass
+
+            algo_label = ""
+            if chart_data and len(chart_data) >= 15:
+                coin_data_match = next((c for c in market_data if c.get("id") == coin_id), None)
+                prediction = Analyzer.predict_direction(chart_data, coin_data_match)
+                algo_label = prediction.get("label", "")
+
+            # ── AI Prediction (hourly supplement) ──
             now = time.time()
             cache = self.trade_ai_cache.get(coin_id, {"timestamp": 0, "pred": ""})
             if now - cache["timestamp"] > 3600 and self.ai_analyzer and self.ai_analyzer.is_configured():
@@ -596,7 +599,13 @@ class CryptoMonitor:
                         cache = {"timestamp": now, "pred": pred.strip()}
                         self.trade_ai_cache[coin_id] = cache
             
-            ai_str = f" | 🤖 AI: {cache['pred']}" if cache['pred'] else ""
+            # Build prediction string: Algo always + AI if available
+            pred_parts = []
+            if algo_label:
+                pred_parts.append(f"📊 {algo_label}")
+            if cache['pred']:
+                pred_parts.append(f"🤖 AI: {cache['pred']}")
+            ai_str = f"\n   {' | '.join(pred_parts)}" if pred_parts else ""
 
             # Choose emoji based on P&L DIRECTION (improving vs worsening)
             # 🟢 = P&L improving (recovering/gaining), 🔴 = P&L worsening
@@ -604,50 +613,27 @@ class CryptoMonitor:
 
             # Loss alert: price dropped below entry
             if pnl_dollars < 0:
-                if is_max_loss:
-                    msg = (
-                        f"🔴🔴 {label} <b>{symbol}/USDT</b> — MAX LOSS ❌\n"
-                        f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
-                        f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
-                        f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
-                        f"\n⚠️ MAX LOSS HIT! Consider closing this trade!\n"
-                        f"Use /sell {coin_id} to close"
-                    )
-                else:
-                    msg = (
-                        f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
-                        f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
-                        f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
-                        f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
-                    )
+                msg = (
+                    f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
+                    f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
+                    f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>{ai_str}\n{invest_line}"
+                )
                     
-                    if is_trailing_stop:
-                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}."
+                if is_trailing_stop:
+                    msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}."
                 await self.telegram.send_message(msg)
                 await self.db.update_trade_alert(trade["id"], current_price)
                 log(f"📉 Trade loss: {symbol} {pnl_pct:+.1f}%{f' (${invest_pnl:+.2f})' if invest_pnl is not None else ''}")
 
             # Profit alert: price above entry
             elif pnl_dollars > 0:
-                if is_target_hit:
-                    msg = (
-                        f"🟢🟢 {label} <b>{symbol}/USDT</b> — TARGET HIT 🎯\n"
-                        f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
-                        f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
-                        f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
-                        f"\n🎯 Target REACHED!\n"
-                        f"💡 Consider taking profits!\n\n"
-                        f"Use /sell {coin_id} to close"
-                    )
-                else:
-                    msg = (
-                        f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
-                        f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
-                        f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
-                        f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
-                    )
-                    if is_trailing_stop:
-                        msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}. Consider taking profit!"
+                msg = (
+                    f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
+                    f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
+                    f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>{ai_str}\n{invest_line}"
+                )
+                if is_trailing_stop:
+                    msg += f"\n⚠️ <b>TRAILING STOP WARNING</b>\nPrice moved -{trailing_drop_pct:.1f}% from best ${best_price:,.4f}. Consider taking profit!"
                 await self.telegram.send_message(msg)
                 await self.db.update_trade_alert(trade["id"], current_price)
                 log(f"📈 Trade profit: {symbol} {pnl_pct:+.1f}%{f' (+${invest_pnl:.2f})' if invest_pnl is not None else ''}")

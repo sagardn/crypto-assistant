@@ -388,7 +388,7 @@ class TelegramBot:
             "📊 <b>Market:</b>\n"
             "/status /summary /top /trending /fear /ai\n\n"
             "📈 <b>Trades:</b>\n"
-            "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; [sl=X] [tp=X]\n"
+            "/buy &lt;coin&gt; &lt;price&gt; [f l10 $amount]\n"
             "/sell &lt;coin&gt; — Close trade\n"
             "/trades — View open trades\n\n"
             "🔔 <b>Smart Alerts:</b>\n"
@@ -831,12 +831,9 @@ class TelegramBot:
         # Calculate quantity from investment
         quantity = amount / current_price
 
-        # Open trade with investment amount tracking
-        # Range = 10% of entry (auto)
-        auto_range = current_price * 0.10
         await self.db.open_trade(
             coin_id, coin.get("symbol", coin_id),
-            current_price, auto_range,
+            current_price, 0,
             trade_type="spot", investment_amount=amount
         )
 
@@ -844,8 +841,7 @@ class TelegramBot:
             f"✅ <b>Invested ${amount:.0f} in {name} ({symbol})</b>\n\n"
             f"💰 Entry Price: {format_number(current_price)}\n"
             f"📊 Quantity: {quantity:.6f} {symbol}\n"
-            f"💵 Invested: <b>${amount:.2f}</b>\n"
-            f"🎯 Auto Range: ±{format_number(auto_range)} (10%)\n\n"
+            f"💵 Invested: <b>${amount:.2f}</b>\n\n"
             f"🔔 You'll get P&L alerts:\n"
             f"  🟢 Profit → shows how much you made\n"
             f"  🔴 Loss → shows how much you lost\n\n"
@@ -878,20 +874,19 @@ class TelegramBot:
     # ─── Trade Commands ──────────────────────────────────────
 
     async def cmd_buy(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Open a trade: /buy <coin> <entry_price> <range> [futures]"""
+        """Open a trade: /buy <coin> <entry_price> [futures] [l<leverage>] [$amount]"""
         args = context.args
-        if len(args) < 3:
+        if len(args) < 2:
             await update.message.reply_html(
                 "📈 <b>Open a Trade:</b>\n\n"
                 "<b>Spot trade:</b>\n"
-                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt;\n\n"
+                "/buy &lt;coin&gt; &lt;price&gt;\n\n"
                 "<b>Futures trade:</b>\n"
-                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; f l10 $6.28\n\n"
+                "/buy &lt;coin&gt; &lt;price&gt; f l10 $6.28\n\n"
                 "<b>Examples:</b>\n"
-                "/buy eth 2142 6 — Spot ETH\n"
-                "/buy btc 67000 500 f l20 $50 — 20x Long, $50 margin\n"
-                "/short sol 150 5 l10 $10 — 10x Short, $10 margin\n\n"
-                "💡 Range = profit/loss target in $\n"
+                "/buy eth 2142 — Spot ETH\n"
+                "/buy btc 67000 f l20 $50 — 20x Long, $50 margin\n"
+                "/short sol 150 l10 $10 — 10x Short, $10 margin\n\n"
                 "💡 $amount = your margin to track dollar P&L"
             )
             return
@@ -899,9 +894,8 @@ class TelegramBot:
         coin_query = args[0].lower()
         try:
             entry_price = float(args[1])
-            price_range = float(args[2])
         except ValueError:
-            await update.message.reply_text("❌ Invalid price or range format")
+            await update.message.reply_text("❌ Invalid price format")
             return
 
         trade_type = "spot"
@@ -913,7 +907,7 @@ class TelegramBot:
             direction = "short"
             trade_type = "futures"  # shorts are usually futures
             
-        extra_args = args[3:]
+        extra_args = args[2:]
         for i, arg in enumerate(extra_args):
             arg_lower = arg.lower()
             if arg_lower in ("futures", "future", "f"):
@@ -971,13 +965,13 @@ class TelegramBot:
         if current_price > 0 and abs(current_price - entry_price) / current_price > 0.5:
             await update.message.reply_html(
                 f"⚠️ <b>Warning:</b> Your entry price (${entry_price}) is >50% away from the current market price (${current_price}).\n"
-                f"<i>Make sure you didn't swap price and range. Format: /buy [coin] [price] [range]</i>\n\n"
+                f"<i>Make sure you entered the correct price.</i>\n\n"
                 f"✅ Trade will still be registered with your entry price."
             )
 
         # Open trade
         await self.db.open_trade(
-            coin_id, search.get("symbol", coin_query), entry_price, price_range,
+            coin_id, search.get("symbol", coin_query), entry_price, 0,
             trade_type, leverage=leverage, direction=direction,
             investment_amount=investment_amount
         )
@@ -1000,7 +994,6 @@ class TelegramBot:
         msg = (
             f"✅ <b>{compact_label} Trade Opened — {name} ({symbol}/USDT)</b>\n\n"
             f"   Entry: <b>${entry_price:,.2f}</b>\n"
-            f"   Range: <b>${price_range:,.2f}</b>\n"
         )
         if current_price:
             msg += f"   {pnl_emoji} Now: ${current_price:,.2f} | P&L: <b>{pnl_pct:+.1f}%</b>\n"
@@ -1098,8 +1091,8 @@ class TelegramBot:
             await update.message.reply_html(
                 "📈 No active trades.\n\n"
                 "Open one with:\n"
-                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt;\n"
-                "/buy &lt;coin&gt; &lt;price&gt; &lt;range&gt; futures"
+                "/buy &lt;coin&gt; &lt;price&gt;\n"
+                "/buy &lt;coin&gt; &lt;price&gt; f l10 $amount"
             )
             return
 
@@ -1115,7 +1108,6 @@ class TelegramBot:
             coin_id = trade["coin_id"]
             symbol = trade["symbol"].upper()
             entry = trade["entry_price"]
-            rng = trade["price_range"]
             direction = trade.get("direction", "long")
             trade_type = trade.get("trade_type", "spot")
             current = price_map.get(coin_id, 0)
@@ -1155,8 +1147,7 @@ class TelegramBot:
             msg += (
                 f"{emoji} {label} <b>{symbol}/USDT</b>\n"
                 f"   Entry: ${entry:,.4f} | Now: ${current:,.4f}\n"
-                f"   P&L: <b>{pnl_text}</b>\n"
-                f"   Range: ${rng:,.4f}{ai_str}\n\n"
+                f"   P&L: <b>{pnl_text}</b>{ai_str}\n\n"
             )
 
         total_emoji = "🟢" if total_pnl >= 0 else "🔴"
@@ -1898,7 +1889,7 @@ class TelegramBot:
             leverage = int(result.get("leverage", 1))
             direction = result.get("direction", "long").lower()
             amount_invested = float(result.get("amount_invested", 0))
-            price_range = float(result.get("price_range", 0))
+            price_range = 0
 
             if not symbol or not entry_price:
                 await status_msg.edit_text("❌ AI could not extract coin or price from this screenshot.")
@@ -1914,14 +1905,10 @@ class TelegramBot:
             coin_name = search.get("name", symbol)
             coin_symbol = search.get("symbol", symbol).upper()
 
-            # Auto price range if not provided
-            if not price_range or price_range <= 0:
-                price_range = entry_price * 0.005  # 0.5% default
-
             # Open the trade
             await self.db.open_trade(
                 coin_id, search.get("symbol", symbol),
-                entry_price, price_range,
+                entry_price, 0,
                 trade_type, leverage=leverage, direction=direction,
                 investment_amount=amount_invested
             )
@@ -1941,9 +1928,8 @@ class TelegramBot:
                 f"📸✅ <b>Trade Auto-Registered from Screenshot!</b>\n\n"
                 f"{label} — <b>{coin_name} ({coin_symbol}/USDT)</b>\n\n"
                 f"💰 Entry: <b>${entry_price:,.4f}</b>\n"
-                f"🎯 Range: <b>${price_range:,.4f}</b>\n"
                 f"{invest_line}"
-                f"\n🔔 You'll get live P&L alerts every 2 min\n"
+                f"\n🔔 You'll get live P&L alerts\n"
                 f"💡 Use /sell {coin_id} when you close the trade"
             )
 

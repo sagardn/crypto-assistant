@@ -539,3 +539,201 @@ class Analyzer:
                 await self.db.deactivate_alert(alert["id"])
 
         return triggered
+
+    # ─── Algorithmic Direction Predictor ──────────────────────
+
+    @staticmethod
+    def predict_direction(prices, coin_data=None):
+        """
+        Pure code-based UP/DOWN predictor using technical indicators.
+
+        Signals used (weighted voting):
+          1. RSI(14)        — oversold=UP, overbought=DOWN        (weight 2)
+          2. EMA 9/21 cross — 9 > 21 = UP, 9 < 21 = DOWN         (weight 2)
+          3. MACD histogram — rising = UP, falling = DOWN          (weight 2)
+          4. Price vs SMA50 — above = UP, below = DOWN             (weight 1)
+          5. Momentum       — last 5 closes trending               (weight 1)
+          6. 24h/7d align   — both positive=UP, both neg=DOWN      (weight 1)
+
+        Args:
+            prices: list of price floats (at least 50 points for best results)
+            coin_data: optional dict with 24h/7d change percentages
+
+        Returns:
+            dict: {"direction": "UP"/"DOWN"/"NEUTRAL",
+                   "confidence": 0-100,
+                   "signals": {"rsi": ..., "ema": ..., ...},
+                   "label": "⬆️ UP (73%)"}
+        """
+        if not prices or len(prices) < 15:
+            return {"direction": "NEUTRAL", "confidence": 0,
+                    "signals": {}, "label": "➡️ NEUTRAL (insufficient data)"}
+
+        score = 0  # positive = UP, negative = DOWN
+        max_score = 0
+        signals = {}
+
+        # ── 1. RSI(14) ──
+        rsi = Analyzer.calculate_rsi(prices)
+        if rsi is not None:
+            max_score += 2
+            if rsi < 30:
+                score += 2
+                signals["rsi"] = f"⬆️ {rsi:.0f} (oversold)"
+            elif rsi < 40:
+                score += 1
+                signals["rsi"] = f"⬆️ {rsi:.0f} (near oversold)"
+            elif rsi > 70:
+                score -= 2
+                signals["rsi"] = f"⬇️ {rsi:.0f} (overbought)"
+            elif rsi > 60:
+                score -= 1
+                signals["rsi"] = f"⬇️ {rsi:.0f} (near overbought)"
+            else:
+                signals["rsi"] = f"➡️ {rsi:.0f} (neutral)"
+
+        # ── 2. EMA 9/21 Crossover ──
+        if len(prices) >= 21:
+            max_score += 2
+            ema9 = Analyzer._calc_ema(prices, 9)
+            ema21 = Analyzer._calc_ema(prices, 21)
+            if ema9 > ema21:
+                gap_pct = (ema9 - ema21) / ema21 * 100
+                score += 2
+                signals["ema"] = f"⬆️ EMA9 > EMA21 (+{gap_pct:.2f}%)"
+            else:
+                gap_pct = (ema21 - ema9) / ema21 * 100
+                score -= 2
+                signals["ema"] = f"⬇️ EMA9 < EMA21 (-{gap_pct:.2f}%)"
+
+        # ── 3. MACD Histogram Slope ──
+        if len(prices) >= 35:
+            max_score += 2
+            macd_line, signal_line, histogram = Analyzer._calc_macd(prices)
+            if len(histogram) >= 3:
+                h_slope = histogram[-1] - histogram[-3]
+                if histogram[-1] > 0 and h_slope > 0:
+                    score += 2
+                    signals["macd"] = f"⬆️ Bullish (hist rising)"
+                elif histogram[-1] > 0 and h_slope <= 0:
+                    score += 1
+                    signals["macd"] = f"⬆️ Bullish (hist fading)"
+                elif histogram[-1] < 0 and h_slope > 0:
+                    score -= 1
+                    signals["macd"] = f"⬇️ Bearish (hist recovering)"
+                else:
+                    score -= 2
+                    signals["macd"] = f"⬇️ Bearish (hist falling)"
+
+        # ── 4. Price vs SMA50 ──
+        if len(prices) >= 50:
+            max_score += 1
+            sma50 = sum(prices[-50:]) / 50
+            current = prices[-1]
+            if current > sma50:
+                score += 1
+                signals["sma50"] = f"⬆️ Price above SMA50"
+            else:
+                score -= 1
+                signals["sma50"] = f"⬇️ Price below SMA50"
+
+        # ── 5. Recent Candle Momentum (last 5 closes) ──
+        if len(prices) >= 6:
+            max_score += 1
+            recent = prices[-5:]
+            ups = sum(1 for i in range(1, len(recent)) if recent[i] > recent[i-1])
+            downs = sum(1 for i in range(1, len(recent)) if recent[i] < recent[i-1])
+            if ups >= 4:
+                score += 1
+                signals["momentum"] = f"⬆️ {ups}/4 candles up"
+            elif downs >= 4:
+                score -= 1
+                signals["momentum"] = f"⬇️ {downs}/4 candles down"
+            else:
+                signals["momentum"] = f"➡️ Mixed ({ups} up, {downs} down)"
+
+        # ── 6. 24h/7d Change Alignment ──
+        if coin_data:
+            max_score += 1
+            c24 = coin_data.get("price_change_percentage_24h_in_currency", 0) or 0
+            c7d = coin_data.get("price_change_percentage_7d_in_currency", 0) or 0
+            if c24 > 0 and c7d > 0:
+                score += 1
+                signals["trend"] = f"⬆️ 24h +{c24:.1f}%, 7d +{c7d:.1f}%"
+            elif c24 < 0 and c7d < 0:
+                score -= 1
+                signals["trend"] = f"⬇️ 24h {c24:.1f}%, 7d {c7d:.1f}%"
+            else:
+                signals["trend"] = f"➡️ Mixed 24h {c24:+.1f}%, 7d {c7d:+.1f}%"
+
+        # ── Final Verdict ──
+        if max_score == 0:
+            return {"direction": "NEUTRAL", "confidence": 0,
+                    "signals": signals, "label": "➡️ NEUTRAL"}
+
+        confidence = abs(score) / max_score * 100
+        if score > 0:
+            direction = "UP"
+            emoji = "⬆️"
+        elif score < 0:
+            direction = "DOWN"
+            emoji = "⬇️"
+        else:
+            direction = "NEUTRAL"
+            emoji = "➡️"
+
+        label = f"{emoji} {direction} ({confidence:.0f}%)"
+
+        return {
+            "direction": direction,
+            "confidence": round(confidence),
+            "signals": signals,
+            "label": label,
+            "score": score,
+            "max_score": max_score,
+        }
+
+    @staticmethod
+    def _calc_ema(prices, period):
+        """Calculate Exponential Moving Average."""
+        multiplier = 2 / (period + 1)
+        ema = sum(prices[:period]) / period  # seed with SMA
+        for price in prices[period:]:
+            ema = (price - ema) * multiplier + ema
+        return ema
+
+    @staticmethod
+    def _calc_macd(prices, fast=12, slow=26, signal=9):
+        """Calculate MACD line, signal line, and histogram."""
+        ema_fast = []
+        ema_slow = []
+
+        # Calculate EMAs
+        f_mult = 2 / (fast + 1)
+        s_mult = 2 / (slow + 1)
+
+        f_ema = sum(prices[:fast]) / fast
+        s_ema = sum(prices[:slow]) / slow
+
+        for i in range(slow, len(prices)):
+            f_ema = (prices[i] - f_ema) * f_mult + f_ema
+            s_ema = (prices[i] - s_ema) * s_mult + s_ema
+            ema_fast.append(f_ema)
+            ema_slow.append(s_ema)
+
+        macd_line = [f - s for f, s in zip(ema_fast, ema_slow)]
+
+        if len(macd_line) < signal:
+            return macd_line, [], []
+
+        sig_mult = 2 / (signal + 1)
+        sig_ema = sum(macd_line[:signal]) / signal
+        signal_line = []
+        for val in macd_line[signal:]:
+            sig_ema = (val - sig_ema) * sig_mult + sig_ema
+            signal_line.append(sig_ema)
+
+        histogram = [m - s for m, s in zip(macd_line[-len(signal_line):], signal_line)]
+
+        return macd_line, signal_line, histogram
+
