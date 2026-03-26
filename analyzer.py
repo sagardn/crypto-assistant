@@ -248,16 +248,17 @@ class Analyzer:
         # ── MA trend signals ──
         if ma_20 is not None and ma_50 is not None:
             if ma_20 < 1.0 and ma_50 < 1.0:
-                # Price above both MAs AND 20MA > 50MA = confirmed uptrend
-                if ma_20 > ma_50:
-                    score -= 2  # Price below trend
+                # ma/price < 1 means price is ABOVE the MA
+                if ma_20 < ma_50:
+                    score -= 2  # 20MA further below price than 50MA — bearish crossover
                     reasons.append("📉 Below both MAs — downtrend")
                 else:
-                    score += 1
+                    score += 2
+                    reasons.append("📈 Above 20MA & 50MA — confirmed uptrend")
             elif ma_20 >= 1.0 and ma_50 >= 1.0:
-                score += 2
-                reasons.append("📈 Above 20MA & 50MA — confirmed uptrend")
-            if ma_50 is not None and ma_50 < 0.95:
+                score -= 2
+                reasons.append("📉 Price below both MAs — downtrend")
+            if ma_50 is not None and ma_50 > 1.05:
                 score -= 2
                 reasons.append("📉 Well below 50MA — strong downtrend")
 
@@ -382,12 +383,12 @@ class Analyzer:
 
         # Price drop in 24h
         change_24h = coin.get("price_change_percentage_24h_in_currency", 0) or 0
-        if change_24h < -3:
-            score += 2
-            reasons.append(f"📉 24h drop: {change_24h:.1f}%")
-        elif change_24h < -5:
+        if change_24h < -5:
             score += 3
             reasons.append(f"📉 Major 24h drop: {change_24h:.1f}%")
+        elif change_24h < -3:
+            score += 2
+            reasons.append(f"📉 24h drop: {change_24h:.1f}%")
 
         # RSI oversold
         if rsi and rsi < RSI_OVERSOLD:

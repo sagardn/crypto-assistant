@@ -448,8 +448,24 @@ class CryptoMonitor:
         if not trades:
             return
 
-        # Build price map from market data
-        price_map = {c.get("id", c.get("symbol", "")): c for c in market_data if c.get("current_price")}
+        from config import TRADE_UP_ALERT_INTERVAL_MIN
+
+        # Get UP alert interval from Telegram settings (live-configurable)
+        up_alert_interval = TRADE_UP_ALERT_INTERVAL_MIN  # default from config
+        if hasattr(self.telegram, 'up_alert_interval'):
+            up_alert_interval = self.telegram.up_alert_interval
+
+        # Build price map from market data (by id AND symbol for better matching)
+        price_map = {}
+        symbol_map = {}
+        for c in market_data:
+            if c.get("current_price"):
+                key = c.get("id", c.get("symbol", ""))
+                price_map[key] = c
+                sym = c.get("symbol", "").lower()
+                if sym:
+                    symbol_map[sym] = c
+
         now = time.time()
 
         for trade in trades:
@@ -460,12 +476,10 @@ class CryptoMonitor:
             trade_type = trade.get("trade_type", "spot")
             last_alert = trade.get("last_alert_time", 0)
 
-            # Skip if cooldown (2 minutes between alerts per trade)
-            if now - last_alert < 120:
-                continue
-
-            # Get current price
+            # Get current price — try id first, then symbol, then CoinGecko fallback
             coin_data = price_map.get(coin_id)
+            if not coin_data:
+                coin_data = symbol_map.get(trade["symbol"].lower())
             if not coin_data:
                 # Coin not in tracked list, fetch individually
                 fetched = await self.coingecko.get_prices([coin_id])
@@ -551,13 +565,31 @@ class CryptoMonitor:
             if not (is_milestone or is_target_hit or is_max_loss or is_trailing_stop):
                 continue
 
+            # Determine if P&L is improving (UP) or worsening (DOWN)
+            pnl_improving = pnl_pct > last_pnl_pct
+
+            # Apply different cooldowns for UP vs DOWN alerts
+            if pnl_improving:
+                # UP alert: use configurable interval (0 = OFF)
+                if up_alert_interval == 0:
+                    # UP alerts OFF — only allow target hits / trailing stops
+                    if not (is_target_hit or is_max_loss or is_trailing_stop):
+                        continue
+                else:
+                    # UP alerts with custom cooldown
+                    if now - last_alert < up_alert_interval * 60:
+                        continue
+            else:
+                # DOWN alert: standard 2-min cooldown
+                if now - last_alert < 120:
+                    continue
+
             # Fetch hourly AI prediction
             now = time.time()
             cache = self.trade_ai_cache.get(coin_id, {"timestamp": 0, "pred": ""})
             if now - cache["timestamp"] > 3600 and self.ai_analyzer and self.ai_analyzer.is_configured():
                 coin_data = next((c for c in market_data if c.get("id") == coin_id), None)
                 if coin_data:
-                    import asyncio
                     await asyncio.sleep(0.5)
                     pred = await self.ai_analyzer.analyze_quick_direction(coin_data)
                     if pred:
@@ -565,6 +597,10 @@ class CryptoMonitor:
                         self.trade_ai_cache[coin_id] = cache
             
             ai_str = f" | 🤖 AI: {cache['pred']}" if cache['pred'] else ""
+
+            # Choose emoji based on P&L DIRECTION (improving vs worsening)
+            # 🟢 = P&L improving (recovering/gaining), 🔴 = P&L worsening
+            dir_emoji = "🟢" if pnl_improving else "🔴"
 
             # Loss alert: price dropped below entry
             if pnl_dollars < 0:
@@ -579,7 +615,7 @@ class CryptoMonitor:
                     )
                 else:
                     msg = (
-                        f"🔴 {label} <b>{symbol}/USDT</b>\n"
+                        f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
                         f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
                         f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
                         f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"
@@ -605,7 +641,7 @@ class CryptoMonitor:
                     )
                 else:
                     msg = (
-                        f"🟢 {label} <b>{symbol}/USDT</b>\n"
+                        f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
                         f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
                         f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>\n"
                         f"   Range: ${rng:,.4f}{ai_str}\n{invest_line}"

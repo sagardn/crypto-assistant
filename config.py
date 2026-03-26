@@ -36,7 +36,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
 
 # ─── NVIDIA API (DeepSeek V3) ──────────────────────────────
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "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")
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
 NVIDIA_MODEL = "deepseek-ai/deepseek-v3.2"
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
@@ -77,6 +77,7 @@ BACKTEST_MAX_DAYS = 365
 # ─── Auto-Trading ───────────────────────────────────────────
 AUTO_TRADE_ENABLED = True
 AUTO_TRADE_AMOUNT = 10  # Dollar amount per automated trade
+TRADE_UP_ALERT_INTERVAL_MIN = 0  # Default UP alert interval in minutes. 0 = OFF. Controllable via /settings in Telegram.
 
 # ─── Tracked Coins ──────────────────────────────────────────
 # Top coins to monitor (CoinGecko IDs)

@@ -40,7 +40,8 @@ class CoinGeckoClient:
                         await asyncio.sleep(wait_sec)
                         continue
                     if resp.status != 200:
-                        logger.error(f"CoinGecko API error {resp.status}: {await resp.text()[:200]}")
+                        error_text = await resp.text()
+                        logger.error(f"CoinGecko API error {resp.status}: {error_text[:200]}")
                         if attempt < retries - 1:
                             await asyncio.sleep(2)
                             continue

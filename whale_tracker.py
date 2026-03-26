@@ -43,11 +43,11 @@ class WhaleTracker:
         async for msg in self.ws:
             if msg.type == aiohttp.WSMsgType.TEXT:
                 data = json.loads(msg.data)
-                self._process_trade(data)
+                await self._process_trade(data)
             elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                 break
 
-    def _process_trade(self, data):
+    async def _process_trade(self, data):
         # Expected format from Binance aggTrade:
         # { 's': 'BTCUSDT', 'p': '60000.00', 'q': '2.5', 'm': True (is_buyer_maker), 'T': timestamp }
         try:
@@ -59,11 +59,11 @@ class WhaleTracker:
             trade_value = price * quantity
 
             if trade_value >= WHALE_ALERT_THRESHOLD:
-                self._trigger_alert(symbol, trade_value, price, quantity, is_sell)
+                await self._trigger_alert(symbol, trade_value, price, quantity, is_sell)
         except Exception as e:
             logger.error(f"Error processing whale trade: {e}")
 
-    def _trigger_alert(self, symbol, value, price, quantity, is_sell):
+    async def _trigger_alert(self, symbol, value, price, quantity, is_sell):
         # We fire and forget the telegram message
         action = "🔴 DUMP" if is_sell else "🟢 PUMP"
         verb = "SOLD" if is_sell else "BOUGHT"

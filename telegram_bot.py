@@ -101,6 +101,8 @@ class TelegramBot:
             "whale_alerts": True,
             "trade_monitor": True,  # Always tracks YOUR bought coins
         }
+        from config import TRADE_UP_ALERT_INTERVAL_MIN
+        self.up_alert_interval = TRADE_UP_ALERT_INTERVAL_MIN  # 0=OFF, else minutes
         self._init_new_modules()
         self._setup_handlers()
 
@@ -153,6 +155,7 @@ class TelegramBot:
         # Inline button callbacks
         self.app.add_handler(CallbackQueryHandler(self.handle_buy_callback, pattern=r"^quickbuy:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_settings_toggle, pattern=r"^toggle:"))
+        self.app.add_handler(CallbackQueryHandler(self.handle_up_alert_interval, pattern=r"^upalert:"))
         self.app.add_handler(CallbackQueryHandler(self.handle_action_callback, pattern=r"^(sell|remove):"))
         self.app.add_handler(CallbackQueryHandler(self.handle_cancel_screenshot_trade, pattern=r"^cancel_ss_trade:"))
         # Photo handler — auto-detect trades from screenshots
@@ -420,7 +423,14 @@ class TelegramBot:
         for key, label in labels.items():
             status = "✅ ON" if self.alert_settings.get(key, True) else "❌ OFF"
             msg += f"{label}: <b>{status}</b>\n"
-        msg += "\n<i>Trade Monitor always tracks your bought coins.</i>"
+
+        # UP alert interval display
+        if self.up_alert_interval == 0:
+            up_str = "❌ OFF"
+        else:
+            up_str = f"✅ Every {self.up_alert_interval} min"
+        msg += f"\n📈 <b>UP Alerts (recovery):</b> {up_str}\n"
+        msg += "<i>DOWN alerts always send every 2 min.\nUP alerts = when P&L is improving.</i>"
         return msg
 
     def _build_settings_keyboard(self):
@@ -441,6 +451,16 @@ class TelegramBot:
                 row = []
         if row:
             buttons.append(row)
+
+        # UP alert interval row
+        intervals = [(0, "OFF"), (2, "2m"), (15, "15m"), (30, "30m"), (60, "60m")]
+        up_row = []
+        for mins, lbl in intervals:
+            sel = "✅" if self.up_alert_interval == mins else "⬜"
+            up_row.append(InlineKeyboardButton(f"{sel} {lbl}", callback_data=f"upalert:{mins}"))
+        buttons.append([InlineKeyboardButton("── 📈 UP Alert Interval ──", callback_data="noop")])
+        buttons.append(up_row)
+
         return InlineKeyboardMarkup(buttons)
 
     async def handle_settings_toggle(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -457,6 +477,23 @@ class TelegramBot:
                 parse_mode="HTML",
                 reply_markup=self._build_settings_keyboard()
             )
+
+    async def handle_up_alert_interval(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle UP alert interval button press."""
+        query = update.callback_query
+        try:
+            mins = int(query.data.replace("upalert:", ""))
+        except ValueError:
+            await query.answer("Invalid")
+            return
+        self.up_alert_interval = mins
+        label = "OFF" if mins == 0 else f"{mins} min"
+        await query.answer(f"UP alerts: {label}")
+        await query.edit_message_text(
+            self._build_settings_message(),
+            parse_mode="HTML",
+            reply_markup=self._build_settings_keyboard()
+        )
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._auth_check(update): return
@@ -759,6 +796,9 @@ class TelegramBot:
         query = update.callback_query
         await query.answer()
 
+        if update.effective_chat.id != self.chat_id:
+            return
+
         # Parse callback data: quickbuy:coin_id:amount
         parts = query.data.split(":")
         if len(parts) != 3:
@@ -815,7 +855,14 @@ class TelegramBot:
         """Handle inline button press for sell / remove."""
         query = update.callback_query
         await query.answer()
-        action, coin_id = query.data.split(":")
+
+        if update.effective_chat.id != self.chat_id:
+            return
+
+        parts = query.data.split(":", 1)
+        if len(parts) != 2:
+            return
+        action, coin_id = parts
         
         context.args = [coin_id]
         await query.edit_message_reply_markup(reply_markup=None)
