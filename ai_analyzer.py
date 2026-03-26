@@ -296,8 +296,31 @@ class AIAnalyzer:
                     return result
         return None
 
+    async def _verify_with_search(self, analysis_text, context=""):
+        """Verify an AI analysis using Gemini with Google Search grounding.
+        Returns the verified/corrected analysis, or the original if verification fails."""
+        if not self.gemini_key:
+            return analysis_text
+
+        verify_prompt = (
+            "You are a REAL-TIME FACT-CHECKER with Google Search access.\n"
+            "Below is a crypto market analysis from AI models. Your job:\n"
+            "1. Use Google Search to verify ALL claims (prices, percentages, events, news)\n"
+            "2. CORRECT any outdated or wrong information with real-time data\n"
+            "3. ADD any important breaking news or events the analysis missed\n"
+            "4. Keep the same concise format but mark corrections with ⚡\n\n"
+            f"{f'Context: {context}' if context else ''}\n\n"
+            f"=== ANALYSIS TO VERIFY ===\n{analysis_text}\n=== END ===\n\n"
+            "Output the VERIFIED analysis with real-time corrections. Be concise (under 250 words)."
+        )
+
+        verified = await self._query_gemini(verify_prompt, max_tokens=400)
+        if verified:
+            return verified
+        return analysis_text
+
     async def _query_consensus(self, prompt, max_tokens=1000):
-        """Query all configuring AI engines concurrently and synthesize a consensus."""
+        """Query all configuring AI engines concurrently, synthesize, then verify with Google Search."""
         import asyncio
         tasks = []
         names = []
@@ -342,10 +365,10 @@ class AIAnalyzer:
             return None
             
         if len(valid_responses) == 1:
-            return valid_responses[0]  # No consensus needed if only 1 succeeded
+            # Single response — verify it with search
+            return await self._verify_with_search(valid_responses[0])
 
-        # Synthesize consensus using the most reliable/fastest agent (Gemini or OpenRouter/DeepSeek)
-        # Note: We request a specific format highlighting consensus
+        # Synthesize consensus using the most reliable/fastest agent
         synthesis_prompt = (
             "You are an expert AI Crypto Consensus Engine.\n"
             "Below are independent analyses from multiple different top-tier AI models analyzing the same cryptocurrency data.\n"
@@ -361,7 +384,12 @@ class AIAnalyzer:
             "3. ⚠️ Always end with a one-sentence risk disclaimer."
         )
 
-        return await self._query(synthesis_prompt, max_tokens=300, prefer_deep=False)
+        synthesis = await self._query(synthesis_prompt, max_tokens=300, prefer_deep=False)
+        if not synthesis:
+            return None
+
+        # Verify the synthesis with Gemini Google Search for real-time accuracy
+        return await self._verify_with_search(synthesis)
 
 
     # ─── Analysis Methods ────────────────────────────────────
