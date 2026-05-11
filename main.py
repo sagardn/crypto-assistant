@@ -535,21 +535,22 @@ class CryptoMonitor:
             if invested and invested > 0:
                 invest_pnl = invested * (pnl_pct / 100)
                 current_value = invested + invest_pnl
-                invest_line = f"   Invested: ${invested:,.2f} | Worth: <b>${current_value:,.2f}</b>\n"
-                pnl_str_fmt = f" (${invest_pnl:+,.2f})"
+                invest_line = f"   💰 ${invested:,.2f} → <b>${current_value:,.2f}</b>\n"
+                pnl_str_fmt = f" ({'+' if invest_pnl >= 0 else ''}${invest_pnl:,.2f})"
             else:
                 invest_pnl = None
                 invest_line = ""
                 pnl_str_fmt = ""
 
-            # Standard alert throttle (1% integer milestones)
+            # Standard alert throttle — whole dollar price change
             last_alert_price = trade.get("last_alert_price") or entry
-            last_pnl_dollars = (entry - last_alert_price) if direction == "short" else (last_alert_price - entry)
-            last_pnl_pct = (last_pnl_dollars / entry * 100) if entry else 0
+            last_pnl_dollars_prev = (entry - last_alert_price) if direction == "short" else (last_alert_price - entry)
+            last_pnl_pct = (last_pnl_dollars_prev / entry * 100) if entry else 0
             if trade_type == "futures":
                 last_pnl_pct *= leverage
 
-            is_milestone = (int(pnl_pct) != int(last_pnl_pct))
+            # Only notify when whole-dollar price changes (e.g. $2,335 → $2,336)
+            is_milestone = (int(current_price) != int(last_alert_price))
 
             # Only alert on milestones or trailing stop
             if not (is_milestone or is_trailing_stop):
@@ -615,7 +616,7 @@ class CryptoMonitor:
             if pnl_dollars < 0:
                 msg = (
                     f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
-                    f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
+                    f"   Now: ${current_price:,.2f} | Entry: ${entry:,.2f}\n"
                     f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>{ai_str}\n{invest_line}"
                 )
                     
@@ -629,7 +630,7 @@ class CryptoMonitor:
             elif pnl_dollars > 0:
                 msg = (
                     f"{dir_emoji} {label} <b>{symbol}/USDT</b>\n"
-                    f"   Entry: ${entry:,.4f} | Now: ${current_price:,.4f}\n"
+                    f"   Now: ${current_price:,.2f} | Entry: ${entry:,.2f}\n"
                     f"   P&L: <b>{pnl_pct:+.1f}%{pnl_str_fmt}</b>{ai_str}\n{invest_line}"
                 )
                 if is_trailing_stop:

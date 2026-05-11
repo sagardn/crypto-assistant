@@ -705,11 +705,12 @@ End your response with a clear '🔮 **PREDICTION: UP**' or '🔮 **PREDICTION: 
     # ─── General AI Chat ─────────────────────────────────────
 
     CHAT_SYSTEM_PROMPT = (
-        "You are a helpful AI assistant with deep crypto market expertise, but you can discuss anything. "
-        "For crypto questions, provide actionable analysis with data and risk disclaimers. "
-        "For general questions, be helpful, concise, and accurate. "
-        "Use emojis for clarity. Keep responses under 500 words. "
-        "Format with bullet points and bold for readability."
+        "You are a smart, friendly personal AI assistant. You can discuss any topic — tech, science, "
+        "life advice, creative ideas, coding, crypto, finance, or casual conversation. "
+        "You also have deep crypto market expertise when needed. "
+        "Be conversational, helpful, and concise. Use emojis naturally. "
+        "Keep responses under 500 words unless the user asks for detail. "
+        "Format with bullet points and bold for readability when appropriate."
     )
 
     async def chat(self, messages, max_tokens=800):
@@ -780,3 +781,94 @@ End your response with a clear '🔮 **PREDICTION: UP**' or '🔮 **PREDICTION: 
 
         return None
 
+    async def chat_with_image(self, image_bytes: bytes, user_text: str, chat_history: list = None, max_tokens=800):
+        """
+        General image discussion using Gemini Vision.
+        Sends the image + user text for analysis/conversation.
+
+        Args:
+            image_bytes: Raw image bytes
+            user_text: User's question/caption about the image
+            chat_history: Optional conversation history for context
+            max_tokens: Max response length
+
+        Returns:
+            AI response string, or None on failure
+        """
+        if not self.gemini_key:
+            return None
+
+        await self._ensure_session()
+
+        import base64
+        b64_image = base64.b64encode(image_bytes).decode("utf-8")
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": self.gemini_key
+        }
+
+        # Build context from chat history
+        context = ""
+        if chat_history and len(chat_history) > 0:
+            recent = chat_history[-6:]  # Last 6 messages for context
+            context = "Recent conversation context:\n"
+            for msg in recent:
+                role = "User" if msg["role"] == "user" else "Assistant"
+                context += f"{role}: {msg['content'][:200]}\n"
+            context += "\n"
+
+        prompt = (
+            f"{self.CHAT_SYSTEM_PROMPT}\n\n"
+            f"{context}"
+            f"The user sent you a photo with this message: {user_text}\n\n"
+            "Respond naturally and helpfully. If the image contains text, data, charts, code, "
+            "or anything useful, analyze and discuss it. Be conversational."
+        )
+
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": b64_image
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+
+        for attempt in range(3):
+            try:
+                async with self.session.post(
+                    GEMINI_API_URL, headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            if parts:
+                                return parts[0].get("text", "")
+                    elif resp.status == 429:
+                        logger.warning(f"Rate limited on Gemini Vision chat, attempt {attempt+1}/3")
+                        if attempt < 2:
+                            await asyncio.sleep(4 * (attempt + 1))
+                            continue
+                        return None
+                    else:
+                        error = await resp.text()
+                        logger.error(f"Gemini Vision chat error {resp.status}: {error[:200]}")
+                        return None
+            except Exception as e:
+                logger.error(f"Gemini Vision chat failed attempt {attempt+1}: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(3)
+                    continue
+                return None
+        return None

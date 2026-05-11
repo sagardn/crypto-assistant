@@ -350,13 +350,12 @@ class TelegramBot:
 
     async def send_startup_message(self):
         msg = (
-            "🟢 <b>Crypto Analyzer Started!</b>\n\n"
-            "📊 Monitoring prices every 30 seconds\n"
-            "🔔 Alerts on ±1% price changes\n"
-            "🚨 Crash detection active\n"
-            "💡 Buy opportunity scanner active\n"
-            f"🤖 AI Analysis: {'✅ Enabled' if self.ai_analyzer and self.ai_analyzer.is_configured() else '❌ Disabled (set GROQ_API_KEY in config.py)'}\n\n"
-            "📝 Commands: /help for full list"
+            "🟢 <b>Assistant Online!</b>\n\n"
+            "🤖 AI Chat — just type anything\n"
+            "📸 Photo Analysis — send any image\n"
+            "📊 Crypto Monitoring — 24/7 active\n"
+            f"🧠 AI: {'✅ Ready' if self.ai_analyzer and self.ai_analyzer.is_configured() else '❌ No API keys'}\n\n"
+            "📝 /help for all commands"
         )
         await self.send_message(msg, reply_markup=self.get_main_keyboard())
 
@@ -365,12 +364,13 @@ class TelegramBot:
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._auth_check(update): return
         await update.message.reply_html(
-            "🟢 <b>Crypto Analyzer Bot</b>\n\n"
-            "I monitor crypto markets 24/7 and alert you on:\n"
-            "• Price changes ≥1%\n"
-            "• Market crashes\n"
-            "• Buy opportunities\n"
-            "• Whale activity\n\n"
+            "🟢 <b>Hey! I'm your AI Assistant</b>\n\n"
+            "I can help you with:\n"
+            "• 💬 Chat about anything — just type!\n"
+            "• 📸 Analyze photos — send an image\n"
+            "• 📊 Crypto monitoring 24/7\n"
+            "• 📈 Trade tracking & P&L alerts\n"
+            "• 🤖 AI market analysis\n\n"
             "Type /help for all commands",
             reply_markup=self.get_main_keyboard()
         )
@@ -378,13 +378,16 @@ class TelegramBot:
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._auth_check(update): return
         msg = (
-            "📝 <b>Available Commands:</b>\n\n"
-            "🔍 <b>Analysis:</b>\n"
-            "/analyze &lt;coin&gt; — Deep analysis + profit label + chart\n"
-            "/scan — Force market scan for buy opportunities\n"
-            "/chart &lt;coin&gt; [days] — Candlestick chart w/ indicators\n"
-            "/risk &lt;coin&gt; — Risk score + position sizing\n"
-            "💬 Or just <b>type any coin name</b>\n\n"
+            "📝 <b>Commands</b>\n\n"
+            "💬 <b>Chat:</b>\n"
+            "Just type anything — I'll respond!\n"
+            "Send a photo — I'll analyze it\n"
+            "/clear — Reset chat history\n\n"
+            "🔍 <b>Crypto Analysis:</b>\n"
+            "/analyze &lt;coin&gt; — Deep analysis + chart\n"
+            "/scan — Market scan for opportunities\n"
+            "/chart &lt;coin&gt; [days] — Candlestick chart\n"
+            "/risk &lt;coin&gt; — Risk score + sizing\n\n"
             "📊 <b>Market:</b>\n"
             "/status /summary /top /trending /fear /ai\n\n"
             "📈 <b>Trades:</b>\n"
@@ -397,11 +400,9 @@ class TelegramBot:
             "📊 /backtest &lt;coin&gt; &lt;strategy&gt; [days]\n"
             "/portfolio /add /remove /alert\n\n"
             "💰 <b>P&L:</b>\n"
-            "/pnl — Total realized P&L\n"
-            "/closeall — Close all trades\n"
-            "/history — Trade history\n\n"
-            "⚙️ /settings — Toggle alert types on/off\n"
-            "/help — This message"
+            "/pnl — Realized P&L | /history\n"
+            "/closeall — Close all trades\n\n"
+            "⚙️ /settings — Toggle alert types"
         )
         await update.message.reply_html(msg, reply_markup=self.get_main_keyboard())
 
@@ -1372,9 +1373,11 @@ class TelegramBot:
         await self._analyze_coin(query, reply)
 
     async def handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle any text message as a coin name to analyze, or main menu buttons."""
+        """Handle any text message — default to AI chat, keyboard buttons still work."""
+        if not self._auth_check(update):
+            return
         text = update.message.text.strip()
-        if not text or len(text) > 50:
+        if not text:
             return
             
         # Handle persistent keyboard buttons
@@ -1397,15 +1400,38 @@ class TelegramBot:
             await self.cmd_settings(update, context)
             return
 
-        # AI chat shortcut: messages starting with "ai " go to AI chat
-        if text.lower().startswith("ai ") and len(text) > 3:
-            context.args = text[3:].split()
-            await self.cmd_ai(update, context)
+        # Everything else goes to AI chat
+        if not self.ai_analyzer or not self.ai_analyzer.is_configured():
+            await update.message.reply_text(
+                "❌ No AI API keys configured.\n"
+                "Set GROQ_API_KEY or other AI keys in .env"
+            )
             return
-            
-        async def reply(text):
-            await update.message.reply_html(text)
-        await self._analyze_coin(text, reply)
+
+        await update.message.reply_text("🤖 Thinking...")
+
+        # Add user message to history
+        self.chat_history.append({"role": "user", "content": text})
+
+        # Keep history to last 20 messages
+        if len(self.chat_history) > 20:
+            self.chat_history = self.chat_history[-20:]
+
+        # Query AI with conversation history
+        response = await self.ai_analyzer.chat(self.chat_history)
+
+        if response:
+            self.chat_history.append({"role": "assistant", "content": response})
+            if len(response) > 4000:
+                for i in range(0, len(response), 4000):
+                    await update.message.reply_text(response[i:i+4000])
+            else:
+                await update.message.reply_text(f"🤖 {response}")
+        else:
+            self.chat_history.pop()
+            await update.message.reply_text(
+                "❌ AI is unavailable right now. Try again in a minute."
+            )
 
     # ─── Photo Sending Helper ────────────────────────────────
 
@@ -1849,99 +1875,111 @@ class TelegramBot:
     # ─── Screenshot Auto-Trade ────────────────────────────────
 
     async def handle_photo_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Auto-detect trades from screenshots (Binance, Bybit, etc.)."""
+        """Handle photos — general image discussion or trade extraction."""
         if not self._auth_check(update):
             return
 
         if not self.ai_analyzer or not self.ai_analyzer.gemini_key:
             await update.message.reply_html(
-                "❌ Screenshot analysis requires <b>Gemini API key</b>.\n"
+                "❌ Image analysis requires <b>Gemini API key</b>.\n"
                 "Set <code>GEMINI_API_KEY</code> in your .env file."
             )
             return
 
-        # Send processing status
-        status_msg = await update.message.reply_text("📸 Analyzing screenshot for trade info...")
+        caption = (update.message.caption or "").strip()
 
+        # Download the highest resolution photo
         try:
-            # Download the highest resolution photo
-            photo = update.message.photo[-1]  # Highest res
+            photo = update.message.photo[-1]
             file = await self.app.bot.get_file(photo.file_id)
             image_bytes = await file.download_as_bytearray()
+        except Exception as e:
+            logger.error(f"Failed to download photo: {e}")
+            await update.message.reply_text("❌ Failed to download image.")
+            return
 
-            # Extract trade info using Gemini Vision
+        # If user sent a caption, use it for general image discussion
+        if caption:
+            status_msg = await update.message.reply_text("🤖 Looking at your image...")
+            response = await self.ai_analyzer.chat_with_image(
+                bytes(image_bytes), caption, self.chat_history
+            )
+            if response:
+                self.chat_history.append({"role": "user", "content": f"[Sent a photo] {caption}"})
+                self.chat_history.append({"role": "assistant", "content": response})
+                if len(self.chat_history) > 20:
+                    self.chat_history = self.chat_history[-20:]
+                await status_msg.edit_text(f"🤖 {response}")
+            else:
+                await status_msg.edit_text("❌ Couldn't analyze the image. Try again.")
+            return
+
+        # No caption — try trade extraction first
+        status_msg = await update.message.reply_text("📸 Analyzing image...")
+
+        try:
             result = await self.ai_analyzer.extract_trade_from_screenshot(bytes(image_bytes))
 
-            if not result:
-                await status_msg.edit_text(
-                    "❌ Could not detect a trade in this screenshot.\n\n"
-                    "💡 Make sure the screenshot clearly shows:\n"
-                    "• Coin pair (e.g. ETHUSDT)\n"
-                    "• Entry/fill price\n"
-                    "• Order type (spot/futures)"
-                )
-                return
+            if result:
+                # Trade detected — register it
+                symbol = result.get("coin_symbol", "").upper().replace("USDT", "")
+                entry_price = float(result.get("entry_price", 0))
+                trade_type = result.get("trade_type", "spot").lower()
+                leverage = int(result.get("leverage", 1))
+                direction = result.get("direction", "long").lower()
+                amount_invested = float(result.get("amount_invested", 0))
 
-            # Extract fields
-            symbol = result.get("coin_symbol", "").upper().replace("USDT", "")
-            entry_price = float(result.get("entry_price", 0))
-            trade_type = result.get("trade_type", "spot").lower()
-            leverage = int(result.get("leverage", 1))
-            direction = result.get("direction", "long").lower()
-            amount_invested = float(result.get("amount_invested", 0))
-            price_range = 0
+                if symbol and entry_price:
+                    search = await self.coingecko.search_coin(symbol)
+                    if search:
+                        coin_id = search["id"]
+                        coin_name = search.get("name", symbol)
+                        coin_symbol = search.get("symbol", symbol).upper()
 
-            if not symbol or not entry_price:
-                await status_msg.edit_text("❌ AI could not extract coin or price from this screenshot.")
-                return
+                        await self.db.open_trade(
+                            coin_id, search.get("symbol", symbol),
+                            entry_price, 0,
+                            trade_type, leverage=leverage, direction=direction,
+                            investment_amount=amount_invested
+                        )
 
-            # Search for the coin on CoinGecko
-            search = await self.coingecko.search_coin(symbol)
-            if not search:
-                await status_msg.edit_text(f"❌ Coin '{symbol}' not found on CoinGecko.")
-                return
+                        dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
+                        label = f"⚡ FUTURES ({leverage}x) {dir_label}" if trade_type == "futures" else "📈 SPOT"
+                        invest_line = f"💵 Invested: <b>${amount_invested:,.2f}</b>\n" if amount_invested > 0 else ""
 
-            coin_id = search["id"]
-            coin_name = search.get("name", symbol)
-            coin_symbol = search.get("symbol", symbol).upper()
+                        msg = (
+                            f"📸✅ <b>Trade Auto-Registered!</b>\n\n"
+                            f"{label} — <b>{coin_name} ({coin_symbol}/USDT)</b>\n\n"
+                            f"💰 Entry: <b>${entry_price:,.4f}</b>\n"
+                            f"{invest_line}"
+                            f"\n🔔 Live P&L alerts active\n"
+                            f"💡 /sell {coin_id} to close"
+                        )
 
-            # Open the trade
-            await self.db.open_trade(
-                coin_id, search.get("symbol", symbol),
-                entry_price, 0,
-                trade_type, leverage=leverage, direction=direction,
-                investment_amount=amount_invested
+                        cancel_btn = InlineKeyboardMarkup([
+                            [InlineKeyboardButton("❌ Cancel (Wrong)", callback_data=f"cancel_ss_trade:{coin_id}")]
+                        ])
+                        await status_msg.edit_text(msg, parse_mode="HTML", reply_markup=cancel_btn)
+                        return
+
+            # No trade found — do general image analysis
+            response = await self.ai_analyzer.chat_with_image(
+                bytes(image_bytes),
+                "Describe what you see in this image. What's interesting about it? If it contains anything useful (data, text, charts), summarize that too.",
+                self.chat_history
             )
-
-            # Build confirmation message
-            dir_label = "⬇️ SHORT" if direction == "short" else "⬆️ LONG"
-            if trade_type == "futures":
-                label = f"⚡ FUTURES ({leverage}x) {dir_label}"
+            if response:
+                self.chat_history.append({"role": "user", "content": "[Sent a photo]"})
+                self.chat_history.append({"role": "assistant", "content": response})
+                if len(self.chat_history) > 20:
+                    self.chat_history = self.chat_history[-20:]
+                await status_msg.edit_text(f"🤖 {response}")
             else:
-                label = "📈 SPOT"
-
-            invest_line = ""
-            if amount_invested > 0:
-                invest_line = f"💵 Invested: <b>${amount_invested:,.2f}</b>\n"
-
-            msg = (
-                f"📸✅ <b>Trade Auto-Registered from Screenshot!</b>\n\n"
-                f"{label} — <b>{coin_name} ({coin_symbol}/USDT)</b>\n\n"
-                f"💰 Entry: <b>${entry_price:,.4f}</b>\n"
-                f"{invest_line}"
-                f"\n🔔 You'll get live P&L alerts\n"
-                f"💡 Use /sell {coin_id} when you close the trade"
-            )
-
-            cancel_btn = InlineKeyboardMarkup([
-                [InlineKeyboardButton("❌ Cancel (Wrong Detection)", callback_data=f"cancel_ss_trade:{coin_id}")]
-            ])
-
-            await status_msg.edit_text(msg, parse_mode="HTML", reply_markup=cancel_btn)
+                await status_msg.edit_text("❌ Couldn't analyze this image. Try sending it with a caption.")
 
         except Exception as e:
-            logger.error(f"Screenshot trade error: {e}", exc_info=True)
-            await status_msg.edit_text(f"❌ Error processing screenshot: {str(e)[:100]}")
+            logger.error(f"Photo handler error: {e}", exc_info=True)
+            await status_msg.edit_text(f"❌ Error: {str(e)[:100]}")
 
     async def handle_cancel_screenshot_trade(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Cancel a trade that was auto-registered from a screenshot."""
